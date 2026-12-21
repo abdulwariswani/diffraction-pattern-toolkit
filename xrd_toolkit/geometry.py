@@ -1,0 +1,261 @@
+"""Stage 4a / Module 4: Metadata-gated Bragg geometry and error propagation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Mapping, Optional
+
+from .config import GateRegistry, GeometryConfig, ToolkitConfig
+
+
+@dataclass(frozen=True)
+class GeometryPeak:
+    """Bragg geometry outputs for a single fitted peak."""
+
+    group_id: int
+    two_theta_obs_deg: float
+    two_theta_corr_deg: float
+    sigma_two_theta_deg: Optional[float]
+    d_spacing_angstrom: Optional[float]
+    sigma_d_angstrom: Optional[float]
+    sigma_d_unscaled_angstrom: Optional[float]
+
+
+@dataclass(frozen=True)
+class GeometryResult:
+    """Top-level geometry outputs with explicit wavelength, zero-shift, and radius provenance."""
+
+    peaks: tuple[GeometryPeak, ...]
+    wavelength_angstrom: Optional[float]
+    wavelength_source: str
+    zero_shift_deg: Optional[float]
+    sigma_zero_deg: Optional[float]
+    goniometer_radius_mm: Optional[float]
+    radius_source: str
+    d_computed: bool
+    warnings: tuple[str, ...]
+
+
+def _geometry_config(config: Optional[Any]) -> GeometryConfig:
+    if config is None:
+        return GeometryConfig()
+    if isinstance(config, ToolkitConfig):
+        return config.geometry
+    if isinstance(config, GeometryConfig):
+        config.validate()
+        return config
+    candidate = getattr(config, "geometry", None)
+    if isinstance(candidate, GeometryConfig):
+        candidate.validate()
+        return candidate
+    raise TypeError("config must be GeometryConfig, ToolkitConfig, or None.")
+
+
+def _meta_value(parsed_metadata: Optional[Any], key: str) -> Optional[float]:
+    if parsed_metadata is None:
+        return None
+    if isinstance(parsed_metadata, Mapping):
+        value = parsed_metadata.get(key)
+    else:
+        value = getattr(parsed_metadata, key, None)
+    if value is None:
+        return None
+    val = float(value)
+    if not math.isfinite(val):
+        return None
+    return val
+
+
+def resolve_wavelength_angstrom(
+    config: Optional[Any], parsed_metadata: Optional[Any] = None
+) -> tuple[Optional[float], str]:
+    """Resolve wavelength with priority: explicit config > radiation config > parsed metadata > None.
+
+    Never silently assumes Cu K-alpha-1.
+    """
+    geom_cfg = _geometry_config(config)
+    if geom_cfg.wavelength_angstrom is not None:
+        lam = float(geom_cfg.wavelength_angstrom)
+        if not math.isfinite(lam) or lam <= 0.0:
+            raise ValueError("wavelength_angstrom must be finite and positive.")
+        return lam, "explicit"
+
+    rad_cfg = getattr(config, "radiation", None)
+    if rad_cfg is not None:
+        for attr in ("lambda_kalpha1", "k_alpha1_angstrom"):
+            val = getattr(rad_cfg, attr, None)
+            if val is not None:
+                lam = float(val)
+                if not math.isfinite(lam) or lam <= 0.0:
+                    raise ValueError(f"radiation.{attr} must be finite and positive.")
+                return lam, "explicit"
+
+    for key in ("wavelength_angstrom", "k_alpha1_angstrom"):
+        val = _meta_value(parsed_metadata, key)
+        if val is not None and val > 0.0:
+            return val, "parsed"
+
+    return None, "none"
+
+
+def resolve_goniometer_radius_mm(
+    config: Optional[Any], parsed_metadata: Optional[Any] = None
+) -> tuple[Optional[float], str]:
+    """Prefer explicit/parsed ``goniometer_radius_mm`` over ``assumed_R_mm``."""
+    geom_cfg = _geometry_config(config)
+    if geom_cfg.goniometer_radius_mm is not None:
+        val = float(geom_cfg.goniometer_radius_mm)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError("goniometer_radius_mm must be finite and positive.")
+        return val, "explicit_or_parsed"
+
+    parsed_r = _meta_value(parsed_metadata, "goniometer_radius_mm")
+    if parsed_r is not None and parsed_r > 0.0:
+        return parsed_r, "explicit_or_parsed"
+
+    if geom_cfg.assumed_R_mm is not None:
+        val = float(geom_cfg.assumed_R_mm)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError("assumed_R_mm must be finite and positive.")
+        return val, "assumed_fallback"
+
+    return None, "none"
+
+
+def compute_d_spacing_and_sigma(
+    two_theta_obs_deg: float,
+    sigma_two_theta_deg: Optional[float],
+    sigma_two_theta_unscaled_deg: Optional[float],
+    wavelength_angstrom: Optional[float],
+    zero_shift_deg: Optional[float] = None,
+    sigma_zero_deg: Optional[float] = None,
+) -> tuple[float, Optional[float], Optional[float], Optional[float]]:
+    """Compute Bragg d-spacing and propagated ``sigma_d`` (Birge-scaled and unscaled).
+
+    Retains the exact Stage 5 convention:
+        two_theta_corr = two_theta_obs - zero_shift_deg   (if calibrated)
+        d = lambda / (2 * sin(theta))
+        sigma_d = |d * cot(theta) * (pi / 360) * sqrt(sigma_2theta^2 + sigma_zero^2)|
+    """
+    obs = float(two_theta_obs_deg)
+    two_theta_corr_deg = obs - float(zero_shift_deg) if zero_shift_deg is not None else obs
+
+    if wavelength_angstrom is None:
+        return two_theta_corr_deg, None, None, None
+
+    lam = float(wavelength_angstrom)
+    if not math.isfinite(lam) or lam <= 0.0:
+        raise ValueError("wavelength_angstrom must be finite and positive.")
+
+    if not (0.0 < two_theta_corr_deg < 180.0):
+        return two_theta_corr_deg, None, None, None
+
+    theta_rad = math.radians(two_theta_corr_deg / 2.0)
+    sin_t = math.sin(theta_rad)
+    cos_t = math.cos(theta_rad)
+    if sin_t <= 0.0:
+        return two_theta_corr_deg, None, None, None
+
+    d_ang = lam / (2.0 * sin_t)
+    sig_zero = (
+        float(sigma_zero_deg)
+        if sigma_zero_deg is not None and math.isfinite(float(sigma_zero_deg))
+        else 0.0
+    )
+
+    def _prop_sigma_d(sig_2t_deg: Optional[float]) -> Optional[float]:
+        if sig_2t_deg is None:
+            return None
+        s2t = float(sig_2t_deg)
+        if not math.isfinite(s2t) or s2t < 0.0:
+            return None
+        sig_2t_tot_deg = math.hypot(s2t, sig_zero)
+        sig_theta_rad = 0.5 * math.radians(sig_2t_tot_deg)
+        return float(abs(d_ang * (cos_t / sin_t) * sig_theta_rad))
+
+    sigma_d = _prop_sigma_d(sigma_two_theta_deg)
+    sigma_d_unscaled = _prop_sigma_d(sigma_two_theta_unscaled_deg)
+    return two_theta_corr_deg, float(d_ang), sigma_d, sigma_d_unscaled
+
+
+def compute_geometry(
+    fit_result: Any,
+    config: Optional[Any] = None,
+    calibration_result: Optional[Any] = None,
+    parsed_metadata: Optional[Any] = None,
+    registry: Optional[GateRegistry] = None,
+) -> GeometryResult:
+    """Compute Bragg d-spacings and propagated uncertainties from a ``FitResult``."""
+    warnings: list[str] = []
+    lam, lam_src = resolve_wavelength_angstrom(config, parsed_metadata)
+    radius_mm, radius_src = resolve_goniometer_radius_mm(config, parsed_metadata)
+
+    if lam is None:
+        warnings.append("WAVELENGTH_MISSING_D_SKIPPED")
+    if radius_src == "assumed_fallback":
+        warnings.append("GONIOMETER_RADIUS_ASSUMED_FALLBACK")
+
+    if calibration_result is not None and bool(getattr(calibration_result, "calibrated", False)):
+        zero_shift_deg: Optional[float] = float(calibration_result.zero_shift_deg)
+        sz_raw = getattr(calibration_result, "sigma_zero_deg", None)
+        sigma_zero_deg: Optional[float] = float(sz_raw) if sz_raw is not None else None
+    else:
+        zero_shift_deg = None
+        sigma_zero_deg = None
+        warnings.append("UNCALIBRATED_ZERO_SHIFT_NONE")
+
+    geom_peaks: list[GeometryPeak] = []
+    for pk in fit_result.peaks:
+        tt_corr, d_ang, sig_d, sig_d_unsc = compute_d_spacing_and_sigma(
+            two_theta_obs_deg=pk.two_theta_deg,
+            sigma_two_theta_deg=pk.sigma_two_theta,
+            sigma_two_theta_unscaled_deg=pk.sigma_two_theta_unscaled,
+            wavelength_angstrom=lam,
+            zero_shift_deg=zero_shift_deg,
+            sigma_zero_deg=sigma_zero_deg,
+        )
+        geom_peaks.append(
+            GeometryPeak(
+                group_id=pk.group_id,
+                two_theta_obs_deg=float(pk.two_theta_deg),
+                two_theta_corr_deg=tt_corr,
+                sigma_two_theta_deg=pk.sigma_two_theta,
+                d_spacing_angstrom=d_ang,
+                sigma_d_angstrom=sig_d,
+                sigma_d_unscaled_angstrom=sig_d_unsc,
+            )
+        )
+
+    if registry is not None:
+        registry.gate(
+            "Q6_GEOMETRY",
+            "Bragg geometry & d-spacing",
+            f"d_computed={lam is not None}",
+            "explicit or parsed wavelength",
+            True if lam is not None else None,
+            (
+                f"wavelength_angstrom={lam}, wavelength_source={lam_src}, "
+                f"zero_shift_deg={zero_shift_deg}, goniometer_radius_mm={radius_mm}, "
+                f"radius_source={radius_src}, n_peaks={len(geom_peaks)}"
+            ),
+            halt_on_fail=False,
+        )
+
+    return GeometryResult(
+        peaks=tuple(geom_peaks),
+        wavelength_angstrom=lam,
+        wavelength_source=lam_src,
+        zero_shift_deg=zero_shift_deg,
+        sigma_zero_deg=sigma_zero_deg,
+        goniometer_radius_mm=radius_mm,
+        radius_source=radius_src,
+        d_computed=(lam is not None),
+        warnings=tuple(warnings),
+    )
+
+
+def compute_scherrer_or_wh(*args: Any, **kwargs: Any) -> None:
+    """Placeholder for postponed Scherrer / Williamson-Hall broadening analysis."""
+    del args, kwargs
+    raise NotImplementedError("Scherrer / Williamson-Hall analysis is postponed.")
