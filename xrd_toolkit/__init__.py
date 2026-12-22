@@ -120,6 +120,7 @@ from .ingestion import (
     verify_raw_integrity,
 )
 from .preprocessing import PreprocessedScan, apply_optional_roi_and_unit_conversion
+from .pipeline import PipelineResult, run_pipeline, run_xrd_analysis
 from .radiation_treatment import (
     StripResult,
     compute_kbeta_positions,
@@ -169,6 +170,7 @@ __all__ = [
     "PreprocessingConfig",
     "PeakCandidate",
     "ParsedHeaderMetadata",
+    "PipelineResult",
     "RadiationConfig",
     "Provenance",
     "ProvenanceEntry",
@@ -237,6 +239,8 @@ __all__ = [
     "residual_kalpha2_metric",
     "run_stage3",
     "run_diagnostics",
+    "run_pipeline",
+    "run_xrd_analysis",
     "check_aicc_comparability",
     "resolve_effective_g",
     "resolve_goniometer_radius_mm",
