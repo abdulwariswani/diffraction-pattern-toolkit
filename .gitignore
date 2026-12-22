@@ -24,3 +24,6 @@ results.csv
 .DS_Store
 # Editor settings
 .vscode/
+
+__pycache__/
+*.py[cod]
