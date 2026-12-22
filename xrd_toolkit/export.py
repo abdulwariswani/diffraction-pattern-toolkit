@@ -67,9 +67,9 @@ class ExportResult:
     n_parameters: int
 
 
-def _serialize_cell(val: Any) -> str:
+def _serialize_cell(val: Any, none_marker: str = NONE_MARKER) -> str:
     if val is None:
-        return NONE_MARKER
+        return none_marker
     if isinstance(val, bool):
         return "True" if val else "False"
     if isinstance(val, float):
@@ -186,7 +186,9 @@ def build_peak_rows(
             "peak_index": peak_index,
             "group_id": group_id,
             "two_theta_obs_deg": getattr(
-                peak, "two_theta_obs_deg", getattr(peak, "center", None)
+                peak,
+                "two_theta_obs_deg",
+                getattr(peak, "two_theta_deg", getattr(peak, "center", None)),
             ),
             "two_theta_corr_deg": getattr(
                 geom,
@@ -324,6 +326,8 @@ def write_csv(
     path: Union[str, Path],
     columns: Sequence[str],
     rows: Sequence[Mapping[str, Any]],
+    *,
+    none_marker: str = NONE_MARKER,
 ) -> None:
     """Write rows to UTF-8 CSV with exact serialized cells and newline=''."""
     out_path = Path(path)
@@ -332,7 +336,9 @@ def write_csv(
         writer = csv.writer(handle)
         writer.writerow(columns)
         for row in rows:
-            writer.writerow([_serialize_cell(row.get(col)) for col in columns])
+            writer.writerow(
+                [_serialize_cell(row.get(col), none_marker) for col in columns]
+            )
 
 
 def assert_csv_roundtrip(
@@ -341,11 +347,14 @@ def assert_csv_roundtrip(
     expected_rows: Sequence[Mapping[str, Any]],
     *,
     rel_tol: float = 1e-12,
+    none_marker: str = NONE_MARKER,
 ) -> None:
     """
     Re-read a CSV and assert exact schema, row count, strings/booleans/None markers,
     and relative float equality within ``rel_tol``.
     """
+    if not math.isfinite(rel_tol) or rel_tol <= 0.0:
+        raise ValueError("rel_tol must be finite and > 0.")
     csv_path = Path(path)
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.reader(handle)
@@ -372,10 +381,10 @@ def assert_csv_roundtrip(
                 continue
             exp_val = expected.get(col_name)
             if exp_val is None:
-                if actual_str != NONE_MARKER:
+                if actual_str != none_marker:
                     raise AssertionError(
                         f"None marker mismatch at ({row_idx}, {col_name}): "
-                        f"expected {NONE_MARKER!r}, got {actual_str!r}."
+                        f"expected {none_marker!r}, got {actual_str!r}."
                     )
             elif isinstance(exp_val, bool):
                 exp_str = "True" if exp_val else "False"
@@ -427,7 +436,7 @@ def export_csv_tables_and_roundtrip_assert(
     diag_result: DiagnosticsResult,
     config: Any,
     *,
-    rel_tol: float = 1e-12,
+    rel_tol: float | None = None,
 ) -> ExportResult:
     """
     Export ``peaks_table.csv`` and ``parameters_table.csv`` and verify round-trip fidelity.
@@ -436,6 +445,19 @@ def export_csv_tables_and_roundtrip_assert(
     target_dir.mkdir(parents=True, exist_ok=True)
     peaks_path = target_dir / "peaks_table.csv"
     params_path = target_dir / "parameters_table.csv"
+    export_config = getattr(config, "export", None)
+    if export_config is not None and hasattr(export_config, "validate"):
+        export_config.validate()
+    none_marker = getattr(export_config, "none_marker", NONE_MARKER)
+    if not isinstance(none_marker, str):
+        raise ValueError("ExportConfig.none_marker must be a string.")
+    effective_rel_tol = (
+        float(rel_tol)
+        if rel_tol is not None
+        else float(getattr(export_config, "roundtrip_rel_tol", 1e-12))
+    )
+    if not math.isfinite(effective_rel_tol) or effective_rel_tol <= 0.0:
+        raise ValueError("rel_tol must be finite and > 0.")
 
     peak_rows = build_peak_rows(
         fit_result, geom_result, diag_result, config, scan_data=scan_data
@@ -444,11 +466,23 @@ def export_csv_tables_and_roundtrip_assert(
         scan_data, geom_result, cal_result, diag_result, config
     )
 
-    write_csv(peaks_path, PEAKS_COLUMNS, peak_rows)
-    write_csv(params_path, PARAMETERS_COLUMNS, param_rows)
+    write_csv(peaks_path, PEAKS_COLUMNS, peak_rows, none_marker=none_marker)
+    write_csv(params_path, PARAMETERS_COLUMNS, param_rows, none_marker=none_marker)
 
-    assert_csv_roundtrip(peaks_path, PEAKS_COLUMNS, peak_rows, rel_tol=rel_tol)
-    assert_csv_roundtrip(params_path, PARAMETERS_COLUMNS, param_rows, rel_tol=rel_tol)
+    assert_csv_roundtrip(
+        peaks_path,
+        PEAKS_COLUMNS,
+        peak_rows,
+        rel_tol=effective_rel_tol,
+        none_marker=none_marker,
+    )
+    assert_csv_roundtrip(
+        params_path,
+        PARAMETERS_COLUMNS,
+        param_rows,
+        rel_tol=effective_rel_tol,
+        none_marker=none_marker,
+    )
 
     return ExportResult(
         peaks_csv=peaks_path,

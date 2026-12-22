@@ -7,13 +7,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from scipy.stats import chi2
 
 from xrd_toolkit import (
     GateRegistry,
     MetadataConfig,
+    ExportConfig,
     SCHEMA_VERSION,
     ToolkitConfig,
     build_correlation_diagnosis_report,
+    build_peak_rows,
     check_aicc_comparability,
     compute_gated_group_gof,
     export_csv_tables_and_roundtrip_assert,
@@ -177,6 +180,7 @@ class TestGatedPValuesAndAICcGuard:
         p_val, descriptive_only = compute_gated_group_gof(fit.groups[0], False)
         assert p_val is None
         assert descriptive_only is True
+        assert compute_gated_group_gof(SimpleNamespace(), False) == (None, True)
 
         diag = run_diagnostics(scan, bg, None, fit, geom, cal, cfg, reg)
         assert diag.group_p_values == {1: None}
@@ -218,6 +222,24 @@ class TestGatedPValuesAndAICcGuard:
             assert res.status == "FAIL"
             assert "AICc_INCOMPARABLE" in res.detail
             assert field_name in res.diagnostics["mismatches"]
+
+        incomplete = dict(base)
+        del incomplete["mask_hash"]
+        result = check_aicc_comparability(incomplete, incomplete)
+        assert result.status == "FAIL"
+        assert "mask_hash" in result.diagnostics["mismatches"]
+
+    def test_gof_uses_fitter_dof_and_chi_square(self) -> None:
+        group = SimpleNamespace(
+            group_id=1,
+            n_valid_pts=100,
+            n_params=20,
+            chi2_red_whitened=1.0,
+            gof={"dof": 90, "chi2": 130.0},
+        )
+        p_value, descriptive_only = compute_gated_group_gof(group, True)
+        assert descriptive_only is False
+        assert p_value == pytest.approx(chi2.sf(130.0, 90))
 
 
 class TestCSVExportRoundtrip:
@@ -264,3 +286,28 @@ class TestCSVExportRoundtrip:
                 [{"peak_index": 0, "two_theta_obs_deg": 64.9506}],
                 rel_tol=1e-12,
             )
+
+    def test_exports_real_fitted_peak_angle_and_export_config_marker(self, tmp_path: Path) -> None:
+        scan, bg, fit, geom, cal, cfg, reg = _make_fixtures(sigma_validated=False)
+        diag = run_diagnostics(scan, bg, None, fit, geom, cal, cfg, reg)
+        fit.peaks = (
+            SimpleNamespace(
+                peak_index=0,
+                group_id=1,
+                two_theta_deg=64.9506,
+                fwhm_deg=0.3265,
+                bound_pegged_params=(),
+            ),
+        )
+        cfg.export = ExportConfig(none_marker="NULL", roundtrip_rel_tol=1e-9)
+
+        rows = build_peak_rows(fit, geom, diag, cfg, scan_data=scan)
+        assert rows[0]["two_theta_obs_deg"] == 64.9506
+
+        result = export_csv_tables_and_roundtrip_assert(
+            tmp_path, scan, fit, geom, cal, diag, cfg
+        )
+        with result.peaks_csv.open("r", encoding="utf-8", newline="") as fh:
+            rows_on_disk = list(csv.DictReader(fh))
+        assert rows_on_disk[0]["two_theta_obs_deg"] == "64.9506"
+        assert rows_on_disk[0]["p_value"] == "NULL"

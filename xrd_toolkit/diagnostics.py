@@ -123,6 +123,9 @@ def _get_group_chi2_red(group_fit: Any) -> float:
 
 
 def _get_group_dof(group_fit: Any) -> int:
+    gof = getattr(group_fit, "gof", None)
+    if isinstance(gof, Mapping) and gof.get("dof") is not None:
+        return max(1, int(gof["dof"]))
     if hasattr(group_fit, "dof") and getattr(group_fit, "dof") is not None:
         return max(1, int(getattr(group_fit, "dof")))
     n_pts = int(getattr(group_fit, "n_valid_pts", getattr(group_fit, "m", 0)))
@@ -145,11 +148,16 @@ def compute_gated_group_gof(
     Strictly gated on ``sigma_validated == True``. When False, returns
     ``(None, True)`` representing ``(p_value=None, descriptive_only=True)``.
     """
-    dof = _get_group_dof(group_fit)
-    chi2_total = _get_group_chi2_red(group_fit) * float(dof)
-
     if not sigma_validated:
         return None, True
+
+    dof = _get_group_dof(group_fit)
+    gof = getattr(group_fit, "gof", None)
+    chi2_value = gof.get("chi2") if isinstance(gof, Mapping) else None
+    if chi2_value is None:
+        chi2_total = _get_group_chi2_red(group_fit) * float(dof)
+    else:
+        chi2_total = float(chi2_value)
 
     if not math.isfinite(chi2_total) or chi2_total < 0.0:
         return None, True
@@ -173,7 +181,11 @@ def check_aicc_comparability(
     """
     required_keys = ("n_pts", "mask_hash", "weight_mode", "gls_mode_used")
     mismatches = [
-        key for key in required_keys if model_a_meta.get(key) != model_b_meta.get(key)
+        key
+        for key in required_keys
+        if key not in model_a_meta
+        or key not in model_b_meta
+        or model_a_meta[key] != model_b_meta[key]
     ]
     if mismatches:
         return ValidationCheck(
@@ -347,16 +359,31 @@ def run_diagnostics(
 
     if not sigma_validated:
         warnings.append("SIGMA_NOT_VALIDATED_P_VALUES_SUPPRESSED")
+    elif not groups:
+        warnings.append("GOF_PVALUES_UNAVAILABLE_NO_FIT_GROUPS")
+    elif any(p_value is None for p_value in group_p_values.values()):
+        warnings.append("GOF_PVALUES_UNAVAILABLE_INVALID_STATISTICS")
 
+    v3_status = (
+        "NOT_APPLICABLE"
+        if not sigma_validated or not groups
+        else "FAIL"
+        if any(p_value is None for p_value in group_p_values.values())
+        else "PASS"
+    )
+    if v3_status == "PASS":
+        v3_detail = "One-sided p_values computed."
+    elif not sigma_validated:
+        v3_detail = "p_values suppressed (sigma_validated=False)."
+    elif not groups:
+        v3_detail = "No fit groups were available for p-value calculation."
+    else:
+        v3_detail = "One or more group statistics were invalid; p_values unavailable."
     checks.append(
         ValidationCheck(
             check_id="V3_GOF_PVALUE",
-            status="PASS" if sigma_validated else "NOT_APPLICABLE",
-            detail=(
-                "One-sided p_values computed."
-                if sigma_validated
-                else "p_values suppressed (sigma_validated=False)."
-            ),
+            status=v3_status,
+            detail=v3_detail,
             diagnostics={"n_groups": len(groups)},
         )
     )
