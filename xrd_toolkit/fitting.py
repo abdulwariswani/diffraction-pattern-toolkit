@@ -411,6 +411,7 @@ def build_group_whitener(
         deltas = np.maximum(1.0, np.diff(idx).astype(float))
     else:
         deltas = np.maximum(1.0, np.diff(x) / max(dx_med, 1e-12))
+        phi = max(phi, 0.0)
     phi_d = phi ** deltas
     denom = np.sqrt(np.maximum(1.0 - phi_d * phi_d, 1e-12))
 

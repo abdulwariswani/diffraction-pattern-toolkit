@@ -412,7 +412,7 @@ def estimate_lag_dispersion_g(
     y1 = values[lag_k:][valid]
     difference = (y1 - y0) / np.sqrt(np.maximum(y1 + y0, 1.0))
     mad = 1.4826 * float(np.median(np.abs(difference - np.median(difference))))
-    return max(mad * mad / 2.0, 1e-8)
+    return max(mad * mad, 1e-8)
 
 
 def _correlation_summary(
