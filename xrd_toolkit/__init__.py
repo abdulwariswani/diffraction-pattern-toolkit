@@ -98,6 +98,8 @@ from .fitting import (
 from .geometry import (
     GeometryPeak,
     GeometryResult,
+    MicrostructurePeak,
+    MicrostructureResult,
     compute_d_spacing_and_sigma,
     compute_geometry,
     compute_scherrer_or_wh,
@@ -121,6 +123,8 @@ from .ingestion import (
 )
 from .preprocessing import PreprocessedScan, apply_optional_roi_and_unit_conversion
 from .pipeline import PipelineResult, run_pipeline, run_xrd_analysis
+from .project import ProjectConfig, load_project, recalibrate_project, save_project
+from .report import write_report
 from .radiation_treatment import (
     StripResult,
     compute_kbeta_positions,
@@ -158,6 +162,8 @@ __all__ = [
     "GeometryConfig",
     "GeometryPeak",
     "GeometryResult",
+    "MicrostructurePeak",
+    "MicrostructureResult",
     "GroupFitResult",
     "FalseAlarmCalibration",
     "IngestionConfig",
@@ -168,6 +174,7 @@ __all__ = [
     "PEAKS_COLUMNS",
     "PreprocessedScan",
     "PreprocessingConfig",
+    "ProjectConfig",
     "PeakCandidate",
     "ParsedHeaderMetadata",
     "PipelineResult",
@@ -227,6 +234,7 @@ __all__ = [
     "freeze_raw_arrays",
     "group_overlapping_candidates",
     "ingest_scan",
+    "load_project",
     "inspect_kbeta_positions",
     "inverse_kalpha1_angle_deg",
     "lag1_and_runs",
@@ -240,16 +248,19 @@ __all__ = [
     "plot_detection",
     "plot_gate_dashboard",
     "plot_overview",
+    "plot_combined",
     "plot_peak_fits",
     "plot_sensitivity",
     "match_standard_peaks",
     "parse_processing_metadata",
     "quantify_methods_on_lab6",
+    "recalibrate_project",
     "residual_kalpha2_metric",
     "run_stage3",
     "run_diagnostics",
     "run_pipeline",
     "run_xrd_analysis",
+    "save_project",
     "check_aicc_comparability",
     "resolve_effective_g",
     "resolve_goniometer_radius_mm",
@@ -262,6 +273,7 @@ __all__ = [
     "stage2_net_variance",
     "strip_kalpha2",
     "verify_raw_integrity",
+    "write_report",
 ]
 
 _PLOTTING_EXPORTS = frozenset(
@@ -269,6 +281,7 @@ _PLOTTING_EXPORTS = frozenset(
         "plot_all",
         "plot_background_diagnostics",
         "plot_calibration",
+        "plot_combined",
         "plot_correlation_diagnostics",
         "plot_detection",
         "plot_gate_dashboard",

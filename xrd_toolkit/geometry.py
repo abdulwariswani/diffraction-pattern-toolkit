@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import math
 from typing import Any, Mapping, Optional
 
+import numpy as np
+
 from .config import GateRegistry, GeometryConfig, ToolkitConfig
 
 
@@ -255,7 +257,214 @@ def compute_geometry(
     )
 
 
-def compute_scherrer_or_wh(*args: Any, **kwargs: Any) -> None:
-    """Placeholder for postponed Scherrer / Williamson-Hall broadening analysis."""
-    del args, kwargs
-    raise NotImplementedError("Scherrer / Williamson-Hall analysis is postponed.")
+@dataclass(frozen=True)
+class MicrostructurePeak:
+    """Per-peak Scherrer crystallite-size estimate using Gaussian instrumental subtraction."""
+
+    peak_id: int
+    two_theta_corr_deg: float
+    fwhm_obs_deg: float
+    fwhm_inst_deg: float
+    beta_sample_deg: float
+    d_scherrer_nm: Optional[float]
+    excluded_from_wh: bool
+
+
+@dataclass(frozen=True)
+class MicrostructureResult:
+    """Scherrer and Williamson-Hall microstructure outputs (Gaussian quadrature v1)."""
+
+    computed: bool
+    k_scherrer: float
+    wavelength_angstrom: Optional[float]
+    peaks: tuple[MicrostructurePeak, ...]
+    n_broadened_peaks: int
+    wh_computed: bool
+    wh_d_nm: Optional[float]
+    wh_microstrain: Optional[float]
+    wh_intercept: Optional[float]
+    wh_r_squared: Optional[float]
+    warnings: tuple[str, ...]
+
+
+def compute_scherrer_or_wh(
+    fit_result: Any,
+    geom_result: Any,
+    cal_result: Any,
+    *,
+    k_scherrer: float = 0.9,
+) -> MicrostructureResult:
+    """Compute Scherrer crystallite size and Williamson-Hall strain/size (Gaussian quadrature)."""
+    k_val = float(k_scherrer)
+    if not math.isfinite(k_val) or k_val <= 0.0:
+        raise ValueError("k_scherrer must be finite and positive.")
+
+    lam_a = getattr(geom_result, "wavelength_angstrom", None)
+    if (
+        cal_result is None
+        or not bool(getattr(cal_result, "calibrated", False))
+        or str(getattr(cal_result, "caglioti_model", "NONE")) == "NONE"
+    ):
+        return MicrostructureResult(
+            computed=False,
+            k_scherrer=k_val,
+            wavelength_angstrom=lam_a,
+            peaks=(),
+            n_broadened_peaks=0,
+            wh_computed=False,
+            wh_d_nm=None,
+            wh_microstrain=None,
+            wh_intercept=None,
+            wh_r_squared=None,
+            warnings=("MICROSTRUCTURE_SKIPPED_NO_CAGLIOTI_CALIBRATION",),
+        )
+
+    if lam_a is None or not math.isfinite(float(lam_a)) or float(lam_a) <= 0.0:
+        return MicrostructureResult(
+            computed=False,
+            k_scherrer=k_val,
+            wavelength_angstrom=None,
+            peaks=(),
+            n_broadened_peaks=0,
+            wh_computed=False,
+            wh_d_nm=None,
+            wh_microstrain=None,
+            wh_intercept=None,
+            wh_r_squared=None,
+            warnings=("MICROSTRUCTURE_SKIPPED_NO_WAVELENGTH",),
+        )
+
+    fit_peaks = tuple(getattr(fit_result, "peaks", ()) or ())
+    geom_peaks = tuple(getattr(geom_result, "peaks", ()) or ())
+    if len(fit_peaks) != len(geom_peaks):
+        raise ValueError(
+            f"fit_result.peaks ({len(fit_peaks)}) and geom_result.peaks ({len(geom_peaks)}) "
+            "must have matching lengths."
+        )
+
+    lam_nm = float(lam_a) / 10.0
+    warnings: list[str] = []
+    micro_peaks: list[MicrostructurePeak] = []
+    wh_x: list[float] = []
+    wh_y: list[float] = []
+    wh_beta_deg: list[float] = []
+    any_inst_limited = False
+
+    for idx, (fpk, gpk) in enumerate(zip(fit_peaks, geom_peaks)):
+        tt_corr = float(gpk.two_theta_corr_deg)
+        fwhm_obs_deg = float(fpk.fwhm_deg)
+        fwhm_inst_deg = float(cal_result.predict_H_inst(tt_corr))
+        fwhm_obs_rad = math.radians(fwhm_obs_deg)
+        fwhm_inst_rad = math.radians(fwhm_inst_deg)
+        diff_sq = fwhm_obs_rad * fwhm_obs_rad - fwhm_inst_rad * fwhm_inst_rad
+
+        if diff_sq <= 0.0 or not (0.0 < tt_corr < 180.0):
+            any_inst_limited = True
+            micro_peaks.append(
+                MicrostructurePeak(
+                    peak_id=idx,
+                    two_theta_corr_deg=tt_corr,
+                    fwhm_obs_deg=fwhm_obs_deg,
+                    fwhm_inst_deg=fwhm_inst_deg,
+                    beta_sample_deg=0.0,
+                    d_scherrer_nm=None,
+                    excluded_from_wh=True,
+                )
+            )
+            continue
+
+        beta_rad = math.sqrt(diff_sq)
+        beta_deg = math.degrees(beta_rad)
+        theta_rad = math.radians(tt_corr / 2.0)
+        cos_t = math.cos(theta_rad)
+        sin_t = math.sin(theta_rad)
+        d_nm = float(k_val * lam_nm / (beta_rad * cos_t)) if cos_t > 0.0 else None
+        micro_peaks.append(
+            MicrostructurePeak(
+                peak_id=idx,
+                two_theta_corr_deg=tt_corr,
+                fwhm_obs_deg=fwhm_obs_deg,
+                fwhm_inst_deg=fwhm_inst_deg,
+                beta_sample_deg=beta_deg,
+                d_scherrer_nm=d_nm,
+                excluded_from_wh=False,
+            )
+        )
+        wh_x.append(4.0 * sin_t)
+        wh_y.append(beta_rad * cos_t)
+        wh_beta_deg.append(beta_deg)
+
+    if any_inst_limited:
+        warnings.append("INSTRUMENT_LIMITED_PEAKS_EXCLUDED")
+
+    n_broad = len(wh_x)
+    if n_broad < 2:
+        warnings.append("WH_SKIPPED_FEWER_THAN_2_BROADENED_PEAKS")
+        return MicrostructureResult(
+            computed=True,
+            k_scherrer=k_val,
+            wavelength_angstrom=float(lam_a),
+            peaks=tuple(micro_peaks),
+            n_broadened_peaks=n_broad,
+            wh_computed=False,
+            wh_d_nm=None,
+            wh_microstrain=None,
+            wh_intercept=None,
+            wh_r_squared=None,
+            warnings=tuple(warnings),
+        )
+
+    x_arr = np.asarray(wh_x, dtype=float)
+    y_arr = np.asarray(wh_y, dtype=float)
+    if float(np.ptp(x_arr)) <= 0.0:
+        warnings.append("WH_SKIPPED_DEGENERATE_ANGLES")
+        return MicrostructureResult(
+            computed=True,
+            k_scherrer=k_val,
+            wavelength_angstrom=float(lam_a),
+            peaks=tuple(micro_peaks),
+            n_broadened_peaks=n_broad,
+            wh_computed=False,
+            wh_d_nm=None,
+            wh_microstrain=None,
+            wh_intercept=None,
+            wh_r_squared=None,
+            warnings=tuple(warnings),
+        )
+
+    slope, intercept = (float(v) for v in np.polyfit(x_arr, y_arr, 1))
+    if slope < 0.0:
+        warnings.append("WH_NEGATIVE_MICROSTRAIN")
+    if intercept > 0.0:
+        wh_d_nm: Optional[float] = float(k_val * lam_nm / intercept)
+    else:
+        wh_d_nm = None
+        warnings.append("WH_NONPOSITIVE_INTERCEPT")
+
+    if n_broad == 2:
+        warnings.append("WH_EXACT_2_POINT_FIT")
+        wh_r2: Optional[float] = None
+    else:
+        ss_tot = float(np.sum((y_arr - float(np.mean(y_arr))) ** 2))
+        beta_arr = np.asarray(wh_beta_deg, dtype=float)
+        beta_flat = float(np.ptp(beta_arr)) <= 1e-12
+        y_flat = float(np.ptp(y_arr)) <= 1e-12
+        if ss_tot <= 1e-12 or beta_flat or y_flat:
+            wh_r2 = None
+        else:
+            ss_res = float(np.sum((y_arr - (slope * x_arr + intercept)) ** 2))
+            wh_r2 = float(1.0 - ss_res / ss_tot)
+
+    return MicrostructureResult(
+        computed=True,
+        k_scherrer=k_val,
+        wavelength_angstrom=float(lam_a),
+        peaks=tuple(micro_peaks),
+        n_broadened_peaks=n_broad,
+        wh_computed=True,
+        wh_d_nm=wh_d_nm,
+        wh_microstrain=slope,
+        wh_intercept=intercept,
+        wh_r_squared=wh_r2,
+        warnings=tuple(warnings),
+    )

@@ -187,6 +187,84 @@ def plot_overview(res: Any, ax: Optional[Axes] = None) -> Figure:
     return fig
 
 
+def plot_combined(res: Any) -> Figure:
+    """Plot scan, active background, masks, and fitted envelopes in one panel."""
+    _verify_integrity(res)
+    mpl, plt = _import_mpl()
+    from .fitting import _pv_single
+
+    with mpl.rc_context(_PLOT_RCPARAMS):
+        fig, target_ax = plt.subplots(figsize=(10.5, 4.8))
+        x, y = _get_xy(res)
+        bg_res = res.bg_result
+        bg_arr = np.asarray(bg_res.background, dtype=float)
+        strip_res = getattr(res, "strip_result", None)
+        strip_applied = bool(getattr(strip_res, "applied", False))
+
+        if strip_applied:
+            valid_mask = np.asarray(strip_res.valid, dtype=bool)
+            y_primary = bg_arr + np.asarray(strip_res.I1, dtype=float)
+            target_ax.plot(x, y, color="#888888", lw=0.7, alpha=0.25,
+                           label="raw (unstripped)", zorder=1)
+            target_ax.plot(x[valid_mask], y_primary[valid_mask], color="#222222",
+                           lw=0.9, label="scan (Kα2 stripped)", zorder=2)
+        else:
+            target_ax.plot(x, y, color="#222222", lw=0.9, label="scan", zorder=2)
+
+        target_ax.plot(x, bg_arr, color="#1f77b4", lw=1.3, ls="--",
+                       label=f"background ({bg_res.selected_method})", zorder=3)
+        mask = np.asarray(bg_res.mask, dtype=bool)
+        mask_info = bg_res.diagnostics.get("mask", {})
+        mask_source = str(mask_info.get("source", "pass1_only"))
+        shade_color = _MASK_SOURCE_COLORS.get(mask_source, "#fdae6b")
+        for idx, (lo, hi) in enumerate(_contiguous_false_spans(x, mask)):
+            target_ax.axvspan(lo, hi, color=shade_color, alpha=0.22,
+                              label=f"masked ({mask_source})" if idx == 0 else None,
+                              zorder=0)
+
+        fit_res = getattr(res, "fit_result", None)
+        groups = tuple(getattr(fit_res, "groups", ()) or ()) if fit_res is not None else ()
+        total_peaks = len(getattr(fit_res, "peaks", ()) or ()) if fit_res is not None else 0
+        labeled_env = labeled_comp = False
+        for grp in groups:
+            if grp.x_win is None or grp.model_win is None:
+                continue
+            xw = np.asarray(grp.x_win, dtype=float)
+            model = np.asarray(grp.model_win, dtype=float)
+            bg_interp = np.interp(xw, x, bg_arr)
+            envelope = bg_interp + model
+            target_ax.plot(xw, envelope, color="#d62728", lw=1.5,
+                           label=f"fitted peaks (n={total_peaks})" if not labeled_env else None,
+                           zorder=5)
+            labeled_env = True
+            if grp.background_win is not None:
+                local_base = bg_interp + np.asarray(grp.background_win, dtype=float)
+                for pk in grp.peaks:
+                    component = local_base + _pv_single(
+                        xw, float(pk.two_theta_deg), float(pk.height),
+                        float(pk.fwhm_deg), float(pk.eta),
+                    )
+                    target_ax.plot(xw, component, color="#ff7f0e", lw=0.85,
+                                   ls=":", alpha=0.75,
+                                   label="peak components" if not labeled_comp else None,
+                                   zorder=4)
+                    labeled_comp = True
+                    nearest = int(np.argmin(np.abs(xw - float(pk.two_theta_deg))))
+                    target_ax.scatter([float(pk.two_theta_deg)], [float(envelope[nearest])],
+                                      color="#d62728", s=22, zorder=6)
+
+        target_ax.set_xlabel("2θ (deg)")
+        target_ax.set_ylabel(_get_intensity_label(res))
+        title = f"Diffraction Pattern & Fitted Profile ({total_peaks} peaks)"
+        if strip_applied:
+            title += "\nKα2 stripped (fitted peaks show Kα1 component)"
+        target_ax.set_title(title)
+        target_ax.legend(loc="upper right", framealpha=0.88)
+
+    _verify_integrity(res)
+    return fig
+
+
 def plot_background_diagnostics(res: Any, ax: Optional[Axes] = None) -> Figure:
     """Compare active, SNIP, and Chebyshev backgrounds together with their variances."""
     _verify_integrity(res)
