@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 
-from lmfit import Minimizer, Model, Parameters
 import numpy as np
 import pybaselines
 from pybaselines import Baseline
@@ -192,6 +191,8 @@ def fit_chebyshev_lmfit(
     reweighted passes updating ``sigma = sqrt(max(g * background, 1))`` and
     propagates full parameter covariance into ``variance``.
     """
+    from lmfit import Minimizer, Parameters
+
     x_arr = np.asarray(x, dtype=np.float64)
     y_arr = np.asarray(y, dtype=np.float64)
     mask_arr = np.asarray(mask, dtype=bool)
@@ -230,7 +231,7 @@ def fit_chebyshev_lmfit(
         sigma_fit = np.sqrt(np.maximum(g * current[mask_arr], 1.0))
         weights_fit = 1.0 / sigma_fit
 
-        def _residual(p: Parameters) -> np.ndarray:
+        def _residual(p: Any) -> np.ndarray:
             coeffs = np.array([p[name].value for name in coeff_names], dtype=np.float64)
             return (y_fit - basis_fit @ coeffs) * weights_fit
 
@@ -660,13 +661,6 @@ def _pvoigt_linear(
     return intercept + slope * (x - center) + height * shape
 
 
-_PVOIGT_MODEL = Model(
-    _pvoigt_linear,
-    independent_vars=["x"],
-    name="pseudo_voigt_plus_linear",
-)
-
-
 def _fit_local_pseudovoigt(
     x: np.ndarray,
     y: np.ndarray,
@@ -675,6 +669,14 @@ def _fit_local_pseudovoigt(
     candidate: dict[str, Any],
 ) -> Optional[dict[str, float]]:
     """Weighted local pseudo-Voigt + linear background fit for a peak candidate."""
+    from lmfit import Model
+
+    pvoigt_model = Model(
+        _pvoigt_linear,
+        independent_vars=["x"],
+        name="pseudo_voigt_plus_linear",
+    )
+
     dx = float(np.median(np.diff(x)))
     center = float(candidate["center"])
     width = max(float(candidate["width"]), 0.05)
@@ -696,7 +698,7 @@ def _fit_local_pseudovoigt(
         1.0,
     )
 
-    params = _PVOIGT_MODEL.make_params(
+    params = pvoigt_model.make_params(
         center=center,
         height=height0,
         gamma=min(max(width, 0.05), 2.5),
@@ -723,7 +725,7 @@ def _fit_local_pseudovoigt(
     )
 
     try:
-        result = _PVOIGT_MODEL.fit(
+        result = pvoigt_model.fit(
             yy,
             params=params,
             x=xx,

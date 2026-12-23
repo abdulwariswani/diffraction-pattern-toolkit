@@ -233,6 +233,15 @@ __all__ = [
     "lls_forward",
     "lls_inverse",
     "make_pass2_mask",
+    "plot_all",
+    "plot_background_diagnostics",
+    "plot_calibration",
+    "plot_correlation_diagnostics",
+    "plot_detection",
+    "plot_gate_dashboard",
+    "plot_overview",
+    "plot_peak_fits",
+    "plot_sensitivity",
     "match_standard_peaks",
     "parse_processing_metadata",
     "quantify_methods_on_lab6",
@@ -254,3 +263,26 @@ __all__ = [
     "strip_kalpha2",
     "verify_raw_integrity",
 ]
+
+_PLOTTING_EXPORTS = frozenset(
+    {
+        "plot_all",
+        "plot_background_diagnostics",
+        "plot_calibration",
+        "plot_correlation_diagnostics",
+        "plot_detection",
+        "plot_gate_dashboard",
+        "plot_overview",
+        "plot_peak_fits",
+        "plot_sensitivity",
+    }
+)
+
+
+def __getattr__(name: str):
+    """Resolve plotting helpers lazily so matplotlib remains optional."""
+    if name in _PLOTTING_EXPORTS:
+        from . import plotting
+
+        return getattr(plotting, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
