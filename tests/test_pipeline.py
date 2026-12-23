@@ -344,3 +344,46 @@ def test_auto_detection_calibration_mirrors_kalpha2_stripping(tmp_path: Path) ->
     assert res.registry.get("Q4_NULL_CALIBRATION") is not None
     assert res.fit_result.sigma_validated is False
     assert res.export_result is not None and res.export_result.roundtrip_verified is True
+
+
+def test_run_pipeline_with_injected_calibration(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    scan = _write_synthetic_xy(
+        tmp_path / "cached-cal.xy",
+        header_lines=["# Scan: raw", "# Wavelength: 1.54056", "# Intensity units: counts"],
+    )
+    cached = SimpleNamespace(
+        calibrated=True,
+        standard_name="cached standard",
+        zero_shift_deg=0.037,
+        sigma_zero_deg=0.001,
+        caglioti_model="3_param_UVW",
+        matched_peaks=(object(), object()),
+        warnings=(),
+        caglioti_U=0.01,
+        caglioti_V=0.0,
+        caglioti_W=0.01,
+        predict_H_inst=lambda angle: 0.2,
+    )
+    result = run_pipeline(scan, config=ToolkitConfig(
+        background=BackgroundConfig(snip_bias_trials=2),
+        detection=DetectionConfig(snr_threshold=4.5),
+        geometry=GeometryConfig(wavelength_angstrom=1.54056),
+        verbose_gates=False,
+    ), calibration_result=cached)
+    assert result.standard_registry is None
+    assert result.registry.get("Q7_CALIBRATION").status == "PASS"
+    assert result.geometry_result.zero_shift_deg == pytest.approx(0.037)
+
+
+def test_run_pipeline_rejects_both_injected_and_enabled(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    scan = _write_synthetic_xy(tmp_path / "conflict.xy")
+    cfg = ToolkitConfig(calibration=CalibrationConfig(
+        standard_path=str(scan), standard_spec=_lab6_standard_spec(3)
+    ))
+    injected = SimpleNamespace(calibrated=False, warnings=(), matched_peaks=())
+    with pytest.raises(ValueError, match="Cannot pass both calibration_result"):
+        run_pipeline(scan, config=cfg, calibration_result=injected)

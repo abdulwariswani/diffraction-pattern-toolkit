@@ -155,6 +155,65 @@ def test_compute_geometry_with_calibration_and_missing_sigma() -> None:
     assert reg.records[-1].status == "PASS"
 
 
-def test_scherrer_or_wh_stub_raises_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        compute_scherrer_or_wh()
+def _microstructure_inputs(fwhms=(0.30, 0.34, 0.40)):
+    fit = SimpleNamespace(peaks=tuple(SimpleNamespace(fwhm_deg=w) for w in fwhms))
+    geometry = SimpleNamespace(
+        wavelength_angstrom=1.54056,
+        peaks=tuple(
+            SimpleNamespace(two_theta_corr_deg=30.0 + i * 12.0)
+            for i in range(len(fwhms))
+        ),
+    )
+    calibration = SimpleNamespace(
+        calibrated=True,
+        caglioti_model="3_param_UVW",
+        predict_H_inst=lambda angle: 0.10,
+    )
+    return fit, geometry, calibration
+
+
+def test_compute_scherrer_or_wh_returns_microstructure() -> None:
+    fit, geometry, calibration = _microstructure_inputs()
+    result = compute_scherrer_or_wh(fit, geometry, calibration)
+
+    assert result.computed is True
+    assert len(result.peaks) == 3
+    assert result.n_broadened_peaks == 3
+    assert all(peak.d_scherrer_nm is not None for peak in result.peaks)
+    assert result.wh_computed is True
+    assert result.wh_microstrain is not None
+
+
+def test_compute_scherrer_or_wh_skips_with_none_caglioti() -> None:
+    fit, geometry, calibration = _microstructure_inputs()
+    calibration.caglioti_model = "NONE"
+    result = compute_scherrer_or_wh(fit, geometry, calibration)
+    assert result.computed is False
+    assert result.warnings == ("MICROSTRUCTURE_SKIPPED_NO_CAGLIOTI_CALIBRATION",)
+
+
+def test_compute_scherrer_or_wh_excludes_instrument_limited_peaks() -> None:
+    fit, geometry, calibration = _microstructure_inputs((0.05, 0.30, 0.35))
+    result = compute_scherrer_or_wh(fit, geometry, calibration)
+    assert result.peaks[0].excluded_from_wh is True
+    assert result.peaks[0].d_scherrer_nm is None
+    assert result.n_broadened_peaks == 2
+    assert "INSTRUMENT_LIMITED_PEAKS_EXCLUDED" in result.warnings
+
+
+def test_compute_scherrer_or_wh_wh_edge_cases() -> None:
+    fit, geometry, calibration = _microstructure_inputs((0.3, 0.34))
+    exact = compute_scherrer_or_wh(fit, geometry, calibration)
+    assert exact.n_broadened_peaks == 2
+    assert exact.wh_r_squared is None
+    assert "WH_EXACT_2_POINT_FIT" in exact.warnings
+
+    # Equal sample breadths give a zero total sum of squares.
+    fit, geometry, calibration = _microstructure_inputs((0.30, 0.30, 0.30))
+    flat = compute_scherrer_or_wh(fit, geometry, calibration)
+    assert flat.wh_r_squared is None
+
+    # Choose widths that decrease with angle to produce a negative W-H slope.
+    fit, geometry, calibration = _microstructure_inputs((0.45, 0.32, 0.22))
+    negative = compute_scherrer_or_wh(fit, geometry, calibration)
+    assert "WH_NEGATIVE_MICROSTRAIN" in negative.warnings
