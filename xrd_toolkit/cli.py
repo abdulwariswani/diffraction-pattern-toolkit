@@ -127,7 +127,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     cal_path = save_project(Path(args.project), config=cfg, calibration=cal,
                             standard_path=standard, standard_a_angstrom=lattice)
     if not args.quiet:
-        print(f"Initialized project {args.project} ({cal.standard_name}, zero_shift={cal.zero_shift_deg:+.4f}°, model={cal.caglioti_model}) -> {cal_path}")
+        z = f"{cal.zero_shift_deg:+.4f}" if cal.zero_shift_deg is not None else "None"
+        print(f"Initialized project {args.project} ({cal.standard_name}, zero_shift={z}°, model={cal.caglioti_model}) -> {cal_path}")
     return 0
 
 
@@ -136,13 +137,20 @@ def _cmd_recalibrate(args: argparse.Namespace) -> int:
     cfg_path = proj / "config.json"
     if not cfg_path.is_file():
         raise _CLICalibrationError(f"config.json not found in {proj}")
-    cfg = ProjectConfig.from_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
+    try:
+        cfg = ProjectConfig.from_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
+    except (KeyError, json.JSONDecodeError, ValueError) as exc:
+        raise _CLICalibrationError(f"Corrupt config.json in {proj}: {exc}") from exc
     std = Path(args.standard)
     if not std.is_file():
         raise _CLIArgOrInputError(f"Standard file not found: {std}")
     spec, lattice = _build_standard_spec(args.spec, a_angstrom=args.a,
                                           wavelength_angstrom=cfg.default_wavelength_A)
-    path = recalibrate_project(proj, standard_path=std, standard_spec=spec, standard_a_angstrom=lattice)
+    try:
+        path = recalibrate_project(proj, standard_path=std, standard_spec=spec,
+                                   standard_a_angstrom=lattice)
+    except (FileNotFoundError, ValueError) as exc:
+        raise _CLICalibrationError(str(exc)) from exc
     if not args.quiet:
         print(f"Recalibrated project {proj} -> {path}")
     return 0
@@ -152,22 +160,27 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
                  standard: Optional[str], spec_name: Optional[str], lattice: Optional[float],
                  units: Optional[str], time_step: Optional[float], status: Optional[str],
                  micro: bool, diagnostics: bool, strict: bool, max_age: int,
-                 quiet: bool, verbose: bool) -> int:
+                 quiet: bool, verbose: bool, emit_cal_notices: bool = True) -> int:
     if not scan.is_file():
         raise _CLIArgOrInputError(f"Scan file not found: {scan}")
     if (standard is None) != (spec_name is None):
         raise _CLIArgOrInputError("--standard and --spec must be provided together.")
+
     proj_cfg = None
     cached: Optional[CalibrationResult] = None
     source: dict[str, Any] = {"mode": "none", "path": None, "sha256": None,
                               "standard_name": None, "standard_sha256": None,
                               "created_utc": None, "age_days": None, "calibrated": False,
                               "zero_shift_deg": None, "sigma_zero_deg": None, "caglioti_model": "NONE"}
+
     if project is not None and standard is not None:
         print("WARNING: Both --project and --standard supplied; ignoring cached calibration.json and running fresh calibration.", file=sys.stderr)
         cfg_file = project / "config.json"
         if cfg_file.is_file():
-            proj_cfg = ProjectConfig.from_dict(json.loads(cfg_file.read_text(encoding="utf-8")))
+            try:
+                proj_cfg = ProjectConfig.from_dict(json.loads(cfg_file.read_text(encoding="utf-8")))
+            except (KeyError, json.JSONDecodeError, ValueError) as exc:
+                raise _CLICalibrationError(f"Corrupt config.json in {project}: {exc}") from exc
     elif project is not None:
         try:
             proj_cfg, cached = load_project(project)
@@ -184,7 +197,7 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
             age = max(0, (datetime.now(timezone.utc) - datetime.fromisoformat(str(created).replace("Z", "+00:00")).astimezone(timezone.utc)).days) if created else None
         except ValueError:
             age = None
-        if age is not None and age > max_age:
+        if emit_cal_notices and age is not None and age > max_age:
             print(f"WARNING: Calibration in {project} is {age} days old (> {max_age} days); consider 'xrd-toolkit recalibrate'.", file=sys.stderr)
         source = {"mode": "project_cache", "path": provenance.get("calibration_path"),
                   "sha256": provenance.get("calibration_sha256"), "standard_name": cached.standard_name,
@@ -192,7 +205,7 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
                   "age_days": age, "calibrated": cached.calibrated,
                   "zero_shift_deg": cached.zero_shift_deg, "sigma_zero_deg": cached.sigma_zero_deg,
                   "caglioti_model": cached.caglioti_model}
-        if not quiet:
+        if emit_cal_notices and not quiet:
             z = f"{cached.zero_shift_deg:+.4f}" if cached.zero_shift_deg is not None else "None"
             sz = f"{cached.sigma_zero_deg:.4f}" if cached.sigma_zero_deg is not None else "None"
             print(f"Calibration: {cached.standard_name}, zero_shift {z} ± {sz}°, from {created or 'unknown'} (age: {age if age is not None else '?'} days, source: calibration.json)")
@@ -204,6 +217,7 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
         tk = replace(tk, radiation=replace(tk.radiation, lambda_kalpha1=l1, lambda_kalpha2=l2),
                      geometry=replace(tk.geometry, wavelength_angstrom=l1),
                      background=replace(tk.background, lambda_primary_A=l1))
+
     configured = dict(tk.metadata.configured)
     if units:
         configured["intensity_units"] = units
@@ -217,6 +231,7 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
         print("WARNING: --units-in cps supplied without --time-per-step; skipping conversion to counts and keeping intensity units as 'cps'.", file=sys.stderr)
     elif eff_units == "cps":
         tk = replace(tk, preprocessing=replace(tk.preprocessing, target_intensity_units="counts"))
+
     if standard is not None and spec_name is not None:
         std = Path(standard)
         if not std.is_file():
@@ -226,18 +241,29 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
         tk = replace(tk, calibration=CalibrationConfig(standard_path=str(std), standard_spec=std_spec))
 
     out.mkdir(parents=True, exist_ok=True)
-    result = run_xrd_analysis(scan, config=tk, output_dir=out, calibration_result=cached)
+    try:
+        result = run_xrd_analysis(scan, config=tk, output_dir=out, calibration_result=cached)
+    except ValueError as exc:
+        if standard is not None:
+            raise _CLICalibrationError(f"Inline standard calibration failed: {exc}") from exc
+        raise
+
     if standard is not None:
         if not result.calibration_result.calibrated:
             raise _CLICalibrationError(f"Inline standard calibration failed ({', '.join(result.calibration_result.warnings)}).")
         src = Path(standard)
-        source = {"mode": "inline_standard", "path": str(src), "sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
-                  "standard_name": result.calibration_result.standard_name, "standard_sha256": None,
+        std_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+        source = {"mode": "inline_standard", "path": str(src), "sha256": std_sha,
+                  "standard_name": result.calibration_result.standard_name, "standard_sha256": std_sha,
                   "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "age_days": 0,
                   "calibrated": result.calibration_result.calibrated,
                   "zero_shift_deg": result.calibration_result.zero_shift_deg,
                   "sigma_zero_deg": result.calibration_result.sigma_zero_deg,
                   "caglioti_model": result.calibration_result.caglioti_model}
+        if not quiet:
+            z = f"{result.calibration_result.zero_shift_deg:+.4f}" if result.calibration_result.zero_shift_deg is not None else "None"
+            sz = f"{result.calibration_result.sigma_zero_deg:.4f}" if result.calibration_result.sigma_zero_deg is not None else "None"
+            print(f"Calibration: {result.calibration_result.standard_name}, zero_shift {z} ± {sz}°, source: inline --standard")
     elif project is None and not quiet:
         print("Calibration: none (uncalibrated)")
 
@@ -272,15 +298,32 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         raise _CLIArgOrInputError(f"Batch input directory not found: {in_dir}")
     proj = Path(args.project)
     try:
-        proj_cfg, _ = load_project(proj)
+        proj_cfg, cached = load_project(proj)
         prov = load_calibration_provenance(proj)
     except (FileNotFoundError, KeyError, json.JSONDecodeError, ValueError) as exc:
         raise _CLICalibrationError(f"calibration.json not found or corrupt in {proj} — run 'xrd-toolkit init' first ({exc})") from exc
-    tube = args.tube.lower() if args.tube else proj_cfg.tube
-    if args.tube and prov.get("wavelength_angstrom") is not None:
+
+    tube = args.tube.lower() if args.tube else None
+    if tube and prov.get("wavelength_angstrom") is not None:
         lam = _TUBE_WAVELENGTHS[tube][0]
         if abs(lam - float(prov["wavelength_angstrom"])) > .01:
             raise _CLICalibrationError(f"Tube/wavelength mismatch: --tube {args.tube} ({lam:.5f} A) conflicts with calibration.json ({float(prov['wavelength_angstrom']):.5f} A).")
+    cal_lam = prov.get("wavelength_angstrom")
+    if cal_lam is not None and abs(float(proj_cfg.default_wavelength_A) - float(cal_lam)) > .01:
+        raise _CLICalibrationError(f"Project wavelength ({proj_cfg.default_wavelength_A:.5f} A) conflicts with calibration.json ({float(cal_lam):.5f} A).")
+
+    created = prov.get("created_utc")
+    try:
+        age = max(0, (datetime.now(timezone.utc) - datetime.fromisoformat(str(created).replace("Z", "+00:00")).astimezone(timezone.utc)).days) if created else None
+    except ValueError:
+        age = None
+    if age is not None and age > args.max_calibration_age_days:
+        print(f"WARNING: Calibration in {proj} is {age} days old (> {args.max_calibration_age_days} days); consider 'xrd-toolkit recalibrate'.", file=sys.stderr)
+    if not args.quiet:
+        z = f"{cached.zero_shift_deg:+.4f}" if cached.zero_shift_deg is not None else "None"
+        sz = f"{cached.sigma_zero_deg:.4f}" if cached.sigma_zero_deg is not None else "None"
+        print(f"Calibration: {cached.standard_name}, zero_shift {z} ± {sz}°, from {created or 'unknown'} (age: {age if age is not None else '?'} days, source: calibration.json)")
+
     scans = sorted(p for p in in_dir.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_TEXT_EXTENSIONS)
     counts: dict[str, int] = {}
     for p in scans:
@@ -295,7 +338,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             code = _run_analyze(scan, dest, project=proj, tube=tube, standard=None, spec_name=None,
                 lattice=None, units=args.units_in, time_step=args.time_per_step, status=args.scan_status,
                 micro=args.micro, diagnostics=args.diagnostics, strict=args.strict,
-                max_age=args.max_calibration_age_days, quiet=args.quiet, verbose=args.verbose)
+                max_age=args.max_calibration_age_days, quiet=args.quiet, verbose=args.verbose,
+                emit_cal_notices=False)
         except (_CLIArgOrInputError, GateHalt, ValueError) as exc:
             code, err = 3, str(exc)
         except _CLICalibrationError as exc:
@@ -306,7 +350,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             code, err = 1, str(exc)
         highest = max(highest, code)
         summary_path = dest / "summary.json"
-        if summary_path.is_file():
+        if code in (0, 2) and summary_path.is_file():
             data = json.loads(summary_path.read_text(encoding="utf-8"))
             gate = {g["id"]: g["status"] for g in data.get("gates", ())}
             micro_data = data.get("microstructure") or {}
@@ -315,6 +359,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 micro_data.get("wh_d_nm", ""), micro_data.get("wh_microstrain", ""), err])
         else:
             rows.append([scan.name, str(dest), code, "", "", "", "", "", "", "", "", "", "", "", err])
+
     root = Path(args.out)
     root.mkdir(parents=True, exist_ok=True)
     with (root / "batch_summary.csv").open("w", encoding="utf-8", newline="") as fh:
@@ -371,20 +416,51 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     pairs = sorted((abs(angle(x)-angle(y)), i, j) for i, x in enumerate(a) for j, y in enumerate(b) if abs(angle(x)-angle(y)) <= tol)
     useda: set[int] = set(); usedb: set[int] = set()
     print(f"Compare: {da} vs {db} (tol={tol:.3f} deg, k_sigma={ksig:.2f})")
-    za = float(pa.get(("geometry", "sigma_zero_deg"), "") or 0) if ca == "True" else 0
-    zb = float(pb.get(("geometry", "sigma_zero_deg"), "") or 0) if cb == "True" else 0
+    try:
+        za_raw = float(pa.get(("geometry", "sigma_zero_deg"), "") or 0) if ca == "True" else 0.0
+    except (ValueError, TypeError):
+        za_raw = 0.0
+    try:
+        zb_raw = float(pb.get(("geometry", "sigma_zero_deg"), "") or 0) if cb == "True" else 0.0
+    except (ValueError, TypeError):
+        zb_raw = 0.0
+    za = za_raw if math.isfinite(za_raw) else 0.0
+    zb = zb_raw if math.isfinite(zb_raw) else 0.0
     for _, i, j in pairs:
         if i in useda or j in usedb: continue
         useda.add(i); usedb.add(j)
         ra, rb = a[i], b[j]
+        try:
+            a_fwhm, b_fwhm = float(ra['fwhm_deg']), float(rb['fwhm_deg'])
+            d_fwhm = f"{a_fwhm - b_fwhm:+.4f}°" if math.isfinite(a_fwhm) and math.isfinite(b_fwhm) else "—"
+        except (KeyError, ValueError, TypeError):
+            d_fwhm = "—"
+        try:
+            a_eta, b_eta = float(ra['eta']), float(rb['eta'])
+            d_eta = f"{a_eta - b_eta:+.3f}" if math.isfinite(a_eta) and math.isfinite(b_eta) else "—"
+        except (KeyError, ValueError, TypeError):
+            d_eta = "—"
         validated = (ra.get("sigma_validated") == "True" and ra.get("descriptive_only") == "False" and rb.get("sigma_validated") == "True" and rb.get("descriptive_only") == "False" and ra.get("sigma_two_theta") and rb.get("sigma_two_theta"))
         if validated:
-            sigma = math.hypot(math.hypot(float(ra["sigma_two_theta"]), za), math.hypot(float(rb["sigma_two_theta"]), zb))
-            state = ("MATCH_WITHIN_K_SIGMA" if sigma and abs(angle(ra)-angle(rb))/sigma <= ksig else "SHIFT_EXCEEDS_K_SIGMA") if sigma else "RAW_DIFF_ONLY"
-            note = f"z={abs(angle(ra)-angle(rb))/sigma:.2f}" if sigma else "zero sigma"
+            try:
+                sa = float(ra["sigma_two_theta"])
+                sb = float(rb["sigma_two_theta"])
+                sigma = math.hypot(math.hypot(sa, za), math.hypot(sb, zb))
+                valid_sigma = math.isfinite(sa) and math.isfinite(sb) and math.isfinite(sigma) and sigma > 0.0
+            except (KeyError, ValueError, TypeError):
+                sigma = 0.0
+                valid_sigma = False
         else:
-            state, note = "RAW_DIFF_ONLY", "descriptive_only (σ unvalidated; k·σ test skipped)"
-        print(f"Peak A#{ra.get('peak_index')} ({angle(ra):.4f}°) <-> B#{rb.get('peak_index')} ({angle(rb):.4f}°): Δ2θ={angle(ra)-angle(rb):+.4f}° | {state} ({note})")
+            sigma = 0.0
+            valid_sigma = False
+        if valid_sigma:
+            z = abs(angle(ra) - angle(rb)) / sigma
+            state = "MATCH_WITHIN_K_SIGMA" if z <= ksig else "SHIFT_EXCEEDS_K_SIGMA"
+            note = f"z={z:.2f}"
+        else:
+            state = "RAW_DIFF_ONLY"
+            note = "non-finite/zero sigma" if validated else "descriptive_only (σ unvalidated; k·σ test skipped)"
+        print(f"Peak A#{ra.get('peak_index')} ({angle(ra):.4f}°) <-> B#{rb.get('peak_index')} ({angle(rb):.4f}°): Δ2θ={angle(ra)-angle(rb):+.4f}°, ΔFWHM={d_fwhm}, Δη={d_eta} | {state} ({note})")
     ua = [a[i].get("peak_index") for i in range(len(a)) if i not in useda]
     ub = [b[i].get("peak_index") for i in range(len(b)) if i not in usedb]
     if ua or ub: print(f"Unmatched peaks: A={ua}, B={ub}")
