@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xrd-toolkit"
+version = "1.1.0"
+description = "Powder X-ray diffraction analysis pipeline, calibration persistence, and reporting toolkit."
+requires-python = ">=3.10"
+dependencies = [
+    "lmfit",
+    "matplotlib",
+    "numpy",
+    "pybaselines",
+    "scipy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+xrd-toolkit = "xrd_toolkit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["xrd_toolkit*"]
