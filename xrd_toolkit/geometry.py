@@ -347,25 +347,45 @@ def compute_scherrer_or_wh(
     micro_peaks: list[MicrostructurePeak] = []
     wh_x: list[float] = []
     wh_y: list[float] = []
-    wh_beta_deg: list[float] = []
     any_inst_limited = False
 
     for idx, (fpk, gpk) in enumerate(zip(fit_peaks, geom_peaks)):
         tt_corr = float(gpk.two_theta_corr_deg)
         fwhm_obs_deg = float(fpk.fwhm_deg)
-        fwhm_inst_deg = float(cal_result.predict_H_inst(tt_corr))
-        fwhm_obs_rad = math.radians(fwhm_obs_deg)
-        fwhm_inst_rad = math.radians(fwhm_inst_deg)
-        diff_sq = fwhm_obs_rad * fwhm_obs_rad - fwhm_inst_rad * fwhm_inst_rad
-
-        if diff_sq <= 0.0 or not (0.0 < tt_corr < 180.0):
+        if not math.isfinite(tt_corr) or not math.isfinite(fwhm_obs_deg) or not (0.0 < tt_corr < 180.0):
             any_inst_limited = True
             micro_peaks.append(
                 MicrostructurePeak(
                     peak_id=idx,
                     two_theta_corr_deg=tt_corr,
                     fwhm_obs_deg=fwhm_obs_deg,
-                    fwhm_inst_deg=fwhm_inst_deg,
+                    fwhm_inst_deg=0.0,
+                    beta_sample_deg=0.0,
+                    d_scherrer_nm=None,
+                    excluded_from_wh=True,
+                )
+            )
+            continue
+        fwhm_inst_deg = float(cal_result.predict_H_inst(tt_corr))
+        fwhm_obs_rad = math.radians(fwhm_obs_deg)
+        fwhm_inst_rad = math.radians(fwhm_inst_deg)
+        diff_sq = fwhm_obs_rad * fwhm_obs_rad - fwhm_inst_rad * fwhm_inst_rad
+
+        if (
+            not math.isfinite(tt_corr)
+            or not math.isfinite(fwhm_obs_deg)
+            or not math.isfinite(fwhm_inst_deg)
+            or not math.isfinite(diff_sq)
+            or diff_sq <= 0.0
+            or not (0.0 < tt_corr < 180.0)
+        ):
+            any_inst_limited = True
+            micro_peaks.append(
+                MicrostructurePeak(
+                    peak_id=idx,
+                    two_theta_corr_deg=tt_corr,
+                    fwhm_obs_deg=fwhm_obs_deg,
+                    fwhm_inst_deg=0.0,
                     beta_sample_deg=0.0,
                     d_scherrer_nm=None,
                     excluded_from_wh=True,
@@ -392,7 +412,6 @@ def compute_scherrer_or_wh(
         )
         wh_x.append(4.0 * sin_t)
         wh_y.append(beta_rad * cos_t)
-        wh_beta_deg.append(beta_deg)
 
     if any_inst_limited:
         warnings.append("INSTRUMENT_LIMITED_PEAKS_EXCLUDED")
@@ -446,10 +465,12 @@ def compute_scherrer_or_wh(
         wh_r2: Optional[float] = None
     else:
         ss_tot = float(np.sum((y_arr - float(np.mean(y_arr))) ** 2))
-        beta_arr = np.asarray(wh_beta_deg, dtype=float)
-        beta_flat = float(np.ptp(beta_arr)) <= 1e-12
-        y_flat = float(np.ptp(y_arr)) <= 1e-12
-        if ss_tot <= 1e-12 or beta_flat or y_flat:
+        y_scale = max(float(np.max(np.abs(y_arr))), 1e-12)
+        if (
+            not math.isfinite(ss_tot)
+            or ss_tot <= 0.0
+            or float(np.ptp(y_arr)) <= 1e-12 * y_scale
+        ):
             wh_r2 = None
         else:
             ss_res = float(np.sum((y_arr - (slope * x_arr + intercept)) ** 2))

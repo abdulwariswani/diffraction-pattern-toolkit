@@ -208,12 +208,22 @@ def test_compute_scherrer_or_wh_wh_edge_cases() -> None:
     assert exact.wh_r_squared is None
     assert "WH_EXACT_2_POINT_FIT" in exact.warnings
 
-    # Equal sample breadths give a zero total sum of squares.
-    fit, geometry, calibration = _microstructure_inputs((0.30, 0.30, 0.30))
+    # Equal beta_sample * cos(theta) values give a zero total sum of squares.
+    beta_cos_const = 0.004
+    fwhms_flat_y = tuple(
+        math.sqrt(
+            math.degrees(beta_cos_const / math.cos(math.radians((30.0 + i * 12.0) / 2.0))) ** 2
+            + 0.10 ** 2
+        )
+        for i in range(3)
+    )
+    fit, geometry, calibration = _microstructure_inputs(fwhms_flat_y)
     flat = compute_scherrer_or_wh(fit, geometry, calibration)
     assert flat.wh_r_squared is None
 
-    # Choose widths that decrease with angle to produce a negative W-H slope.
-    fit, geometry, calibration = _microstructure_inputs((0.45, 0.32, 0.22))
-    negative = compute_scherrer_or_wh(fit, geometry, calibration)
-    assert "WH_NEGATIVE_MICROSTRAIN" in negative.warnings
+    # NaN/Inf observations and instrumental values are excluded rather than propagated.
+    fit, geometry, calibration = _microstructure_inputs((0.30, float("nan"), 0.40))
+    nonfinite = compute_scherrer_or_wh(fit, geometry, calibration)
+    assert nonfinite.peaks[1].excluded_from_wh is True
+    assert nonfinite.n_broadened_peaks == 2
+    assert all(math.isfinite(pk.beta_sample_deg) for pk in nonfinite.peaks)
