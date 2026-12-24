@@ -1,4 +1,4 @@
-"""Single-file static HTML report generator with tiered disclosure and embedded PNGs."""
+"""Single-file static HTML report generator with tiered disclosure, embedded PNGs, and inline JS table sorting."""
 
 from __future__ import annotations
 
