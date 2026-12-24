@@ -230,6 +230,8 @@ def plot_combined(res: Any) -> Figure:
             if grp.x_win is None or grp.model_win is None:
                 continue
             xw = np.asarray(grp.x_win, dtype=float)
+            if xw.size == 0:
+                continue
             model = np.asarray(grp.model_win, dtype=float)
             bg_interp = np.interp(xw, x, bg_arr)
             envelope = bg_interp + model
@@ -383,7 +385,7 @@ def plot_correlation_diagnostics(res: Any, ax: Optional[Axes] = None) -> Figure:
         z_limit = float(q2.get("z_limit", 2.0))
         diag_cause = str(q2.get("diagnosis_cause", getattr(corr, "diagnosis_cause", "INDETERMINATE")))
         l_corr_steps = getattr(corr, "l_corr_steps", q2.get("l_corr_steps", "N/A"))
-        l_corr_deg = getattr(corr, "l_corr_deg", q2.get("l_corr_deg", None))
+        l_corr_deg = getattr(corr, "l_corr_deg", q2.get("g_point", float("nan")))
         g_point = getattr(corr, "g_point", q2.get("g_point", float("nan")))
         g_lag = getattr(corr, "g_lag", q2.get("g_lag", None))
         g_bias_ratio = getattr(corr, "g_bias_ratio", q2.get("g_bias_ratio", None))

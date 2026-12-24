@@ -197,12 +197,15 @@ def run_pipeline(
                 if cal_result.sigma_zero_deg is not None
                 else "None"
             )
+            n_matched = len(cal_result.matched_peaks)
+            min_matched = base_cfg.calibration.min_matched_peaks_zero
+            injected_valid = n_matched >= min_matched
             registry.gate(
                 "Q7_CALIBRATION",
                 "External standard calibration",
-                f"n_matched={len(cal_result.matched_peaks)}",
-                ">= 2 matched peaks (cached)",
-                True,
+                f"n_matched={n_matched}",
+                f">= {min_matched} matched peaks (cached)",
+                injected_valid,
                 (
                     f"standard={cal_result.standard_name}, zero_shift_deg={zero_str}, "
                     f"sigma_zero_deg={sz_str}, caglioti_model={cal_result.caglioti_model}"

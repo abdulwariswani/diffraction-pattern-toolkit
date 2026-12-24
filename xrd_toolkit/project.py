@@ -208,6 +208,8 @@ def calibration_from_dict(d: Mapping[str, Any]) -> CalibrationResult:
     """Reconstruct a ``CalibrationResult`` from a decoded calibration document."""
     cov_raw = d.get("caglioti_cov")
     cov_arr = np.asarray(cov_raw, dtype=float) if cov_raw is not None else None
+    if cov_arr is not None and not np.all(np.isfinite(cov_arr)):
+        raise ValueError("caglioti_cov must contain only finite numbers.")
     matched = tuple(MatchedCalibrationPeak(
         hkl=item.get("hkl"), two_theta_obs_deg=float(item["two_theta_obs_deg"]),
         sigma_two_theta_deg=_opt_float(item.get("sigma_two_theta_deg")),

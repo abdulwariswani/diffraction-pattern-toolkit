@@ -23,7 +23,7 @@ details.tier-fold{border:1px solid #d0d7de;border-radius:6px;padding:10px 14px;m
 _SORT_JS = """
 (function(){var tbl=document.getElementById('peaks-table');if(!tbl)return;var body=tbl.querySelector('tbody'),active=-1,asc=true;
 tbl.querySelectorAll('th.sortable').forEach(function(th,col){th.addEventListener('click',function(){asc=active===col?!asc:true;active=col;var numeric=th.dataset.type==='num';var rows=Array.from(body.querySelectorAll('tr'));
-rows.sort(function(a,b){var x=a.children[col].dataset.sortVal||a.children[col].textContent.trim(),y=b.children[col].dataset.sortVal||b.children[col].textContent.trim();var ex=!x||x==='σ suppressed'||x==='suppressed',ey=!y||y==='σ suppressed'||y==='suppressed';if(ex||ey)return ex===ey?0:(ex?1:-1);if(numeric){var nx=parseFloat(x),ny=parseFloat(y);return asc?nx-ny:ny-nx;}return asc?x.localeCompare(y):y.localeCompare(x);});rows.forEach(function(r){body.appendChild(r);});});});})();
+rows.sort(function(a,b){var ca=a.children[col],cb=b.children[col];var x=('sortVal'in ca.dataset)?ca.dataset.sortVal:ca.textContent.trim(),y=('sortVal'in cb.dataset)?cb.dataset.sortVal:cb.textContent.trim();var nx=parseFloat(x),ny=parseFloat(y);var ex=!x||x==='σ suppressed'||x==='suppressed'||x==='—'||(numeric&&isNaN(nx)),ey=!y||y==='σ suppressed'||y==='suppressed'||y==='—'||(numeric&&isNaN(ny));if(ex||ey)return ex===ey?0:(ex?1:-1);if(numeric)return asc?nx-ny:ny-nx;return asc?x.localeCompare(y):y.localeCompare(x);});rows.forEach(function(r){body.appendChild(r);});});});})();
 """.strip()
 
 
