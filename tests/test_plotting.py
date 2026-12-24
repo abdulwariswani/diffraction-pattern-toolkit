@@ -29,6 +29,7 @@ from xrd_toolkit.plotting import (
     plot_all,
     plot_background_diagnostics,
     plot_calibration,
+    plot_combined,
     plot_correlation_diagnostics,
     plot_detection,
     plot_gate_dashboard,
@@ -261,5 +262,58 @@ def test_lazy_import_and_public_reexport() -> None:
         "assert 'matplotlib' not in sys.modules; "
         "_ = xrd_toolkit.plot_all; "
         "assert 'matplotlib' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", cmd], check=True)
+
+
+def test_plot_combined_returns_figure(tmp_path: Path) -> None:
+    paths = (
+        _write_synthetic_xy(tmp_path / "raw-combined.xy", seed=81),
+        _write_synthetic_xy(tmp_path / "blank-combined.xy", seed=82,
+            peak_centers=(), peak_heights=(), peak_fwhms=(), peak_etas=()),
+        _write_synthetic_xy(tmp_path / "nonuniform-combined.xy", seed=83, non_uniform=True),
+    )
+    for path in paths:
+        result = run_pipeline(path, config=_fast_cfg())
+        fig = plot_combined(result)
+        try:
+            assert isinstance(fig, Figure)
+            assert len(fig.axes) == 1
+            assert "Diffraction Pattern" in fig.axes[0].get_title()
+        finally:
+            plt.close(fig)
+
+
+def test_plot_combined_kalpha2_stripped_uses_I1_and_faint_raw(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    path = _write_synthetic_xy(tmp_path / "stripped-combined.xy", seed=84)
+    result = run_pipeline(path, config=_fast_cfg())
+    strip = SimpleNamespace(applied=True, valid=np.ones_like(result.preproc_result.x_smp, dtype=bool),
+                            I1=np.full_like(result.preproc_result.y_smp, 7.0))
+    mock = SimpleNamespace(**{**result.__dict__, "strip_result": strip})
+    fig = plot_combined(mock)
+    try:
+        ax = fig.axes[0]
+        raw = next(line for line in ax.lines if line.get_label() == "raw (unstripped)")
+        primary = next(line for line in ax.lines if line.get_label() == "scan (Kα2 stripped)")
+        assert raw.get_alpha() == pytest.approx(0.25)
+        np.testing.assert_allclose(primary.get_ydata(), result.bg_result.background + strip.I1)
+        assert "Kα2 stripped" in ax.get_title()
+        fitted = next((line for line in ax.lines if str(line.get_label()).startswith("fitted peaks")), None)
+        if result.fit_result.groups:
+            assert fitted is not None
+            group = next(g for g in result.fit_result.groups if g.x_win is not None and g.model_win is not None)
+            expected = np.interp(group.x_win, result.preproc_result.x_smp, result.bg_result.background) + group.model_win
+            np.testing.assert_allclose(fitted.get_ydata(), expected)
+    finally:
+        plt.close(fig)
+
+
+def test_plot_combined_is_public_lazy_export() -> None:
+    assert "plot_combined" in xrd_toolkit.__all__
+    cmd = (
+        "import sys, xrd_toolkit; assert 'matplotlib' not in sys.modules; "
+        "_ = xrd_toolkit.plot_combined; assert 'matplotlib' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", cmd], check=True)

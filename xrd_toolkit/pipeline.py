@@ -166,17 +166,76 @@ def run_pipeline(
     scan_path: Union[str, Path],
     config: Optional[ToolkitConfig] = None,
     output_dir: Optional[Union[str, Path]] = None,
+    *,
+    calibration_result: Optional[CalibrationResult] = None,
 ) -> PipelineResult:
     """Run the complete scan-independent XRD pipeline on ``scan_path``."""
     base_cfg = config if config is not None else ToolkitConfig()
     base_cfg.validate()
+
+    if calibration_result is not None and base_cfg.calibration.is_enabled:
+        raise ValueError(
+            "Cannot pass both calibration_result and enabled config.calibration "
+            "(standard_path + standard_spec)."
+        )
 
     # Instance-scoped GateRegistry for the sample scan (strictly isolated per call).
     registry = GateRegistry(verbose=base_cfg.verbose_gates)
 
     # --- Optional Module 5: External Standard Calibration ---
     std_registry: Optional[GateRegistry] = None
-    if base_cfg.calibration.is_enabled:
+    if calibration_result is not None:
+        cal_result = calibration_result
+        if cal_result.calibrated:
+            zero_str = (
+                f"{cal_result.zero_shift_deg:.6f}"
+                if cal_result.zero_shift_deg is not None
+                else "None"
+            )
+            sz_str = (
+                f"{cal_result.sigma_zero_deg:.6f}"
+                if cal_result.sigma_zero_deg is not None
+                else "None"
+            )
+            n_matched = len(cal_result.matched_peaks)
+            min_matched = base_cfg.calibration.min_matched_peaks_zero
+            injected_valid = n_matched >= min_matched
+            registry.gate(
+                "Q7_CALIBRATION",
+                "External standard calibration",
+                f"n_matched={n_matched}",
+                f">= {min_matched} matched peaks (cached)",
+                injected_valid,
+                (
+                    f"standard={cal_result.standard_name}, zero_shift_deg={zero_str}, "
+                    f"sigma_zero_deg={sz_str}, caglioti_model={cal_result.caglioti_model}"
+                ),
+                halt_on_fail=False,
+            )
+        elif (
+            "CALIBRATION_SKIPPED_NO_STANDARD_OR_SPEC" in cal_result.warnings
+            or (cal_result.standard_name is None and not cal_result.matched_peaks)
+        ):
+            registry.gate(
+                "Q7_CALIBRATION",
+                "External standard calibration",
+                "skipped",
+                "both standard_path and standard_spec supplied",
+                None,
+                "STANDARD_OR_SPEC_NOT_SUPPLIED",
+                halt_on_fail=False,
+            )
+        else:
+            registry.gate(
+                "Q7_CALIBRATION",
+                "External standard calibration",
+                len(cal_result.matched_peaks),
+                ">= 2 matched peaks (cached)",
+                False,
+                ", ".join(cal_result.warnings) or "INSUFFICIENT_MATCHED_PEAKS",
+                halt_on_fail=False,
+            )
+    elif base_cfg.calibration.is_enabled:
         assert base_cfg.calibration.standard_path is not None
         std_registry = GateRegistry(verbose=base_cfg.verbose_gates)
         std_cfg = _build_standard_config(base_cfg)
@@ -279,6 +338,13 @@ def run_xrd_analysis(
     scan_path: Union[str, Path],
     config: Optional[ToolkitConfig] = None,
     output_dir: Optional[Union[str, Path]] = None,
+    *,
+    calibration_result: Optional[CalibrationResult] = None,
 ) -> PipelineResult:
     """Public convenience alias for :func:`run_pipeline`."""
-    return run_pipeline(scan_path=scan_path, config=config, output_dir=output_dir)
+    return run_pipeline(
+        scan_path=scan_path,
+        config=config,
+        output_dir=output_dir,
+        calibration_result=calibration_result,
+    )

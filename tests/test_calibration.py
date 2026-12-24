@@ -8,6 +8,7 @@ import pytest
 
 from xrd_toolkit import (
     CalibrationConfig,
+    CalibrationResult,
     GateRegistry,
     GeometryConfig,
     StandardSpec,
@@ -16,6 +17,15 @@ from xrd_toolkit import (
     compute_geometry,
     match_standard_peaks,
     resolve_reference_two_theta,
+)
+from xrd_toolkit.project import (
+    ProjectConfig,
+    calibration_from_dict,
+    calibration_metadata_from_dict,
+    calibration_to_dict,
+    load_project,
+    recalibrate_project,
+    save_project,
 )
 
 
@@ -219,3 +229,100 @@ def test_resolve_reference_two_theta_requires_wavelength_for_d() -> None:
     spec = StandardSpec(name="d_only", reference_d_angstrom=(4.15689, 2.93936))
     with pytest.raises(ValueError, match="wavelength_angstrom"):
         resolve_reference_two_theta(spec, None)
+
+
+def _calibration_for_persistence() -> CalibrationResult:
+    spec = _lab6_spec(5)
+    angles, ds, labels = resolve_reference_two_theta(spec, 1.54056)
+    fit = _mock_fit_from_lines(list(angles), zero_shift=0.025)
+    cal = calibrate_instrument(fit, ToolkitConfig(calibration=CalibrationConfig(
+        standard_path="std.xy", standard_spec=spec
+    )))
+    assert cal.calibrated and cal.caglioti_cov is not None
+    return cal
+
+
+def test_project_roundtrip(tmp_path) -> None:
+    from pathlib import Path
+
+    standard = tmp_path / "standard.xy"
+    standard.write_text("standard data\n", encoding="utf-8")
+    config = ProjectConfig(tube="cu", lambda_kalpha1_A=1.54056,
+                           lambda_kalpha2_A=1.54439, default_wavelength_A=1.54056)
+    cal = _calibration_for_persistence()
+    target = tmp_path / "project"
+    save_project(target, config=config, calibration=cal,
+                 standard_path=standard, standard_a_angstrom=4.15689)
+    loaded_config, loaded = load_project(target)
+    assert loaded_config == config
+    for name in ("calibrated", "standard_name", "zero_shift_deg", "sigma_zero_deg",
+                 "caglioti_U", "caglioti_V", "caglioti_W", "caglioti_model",
+                 "caglioti_subset_rule", "sigma_validated", "warnings"):
+        assert getattr(loaded, name) == getattr(cal, name)
+    np.testing.assert_allclose(loaded.caglioti_cov, cal.caglioti_cov)
+    assert len(loaded.matched_peaks) == len(cal.matched_peaks)
+    for got, expected in zip(loaded.matched_peaks, cal.matched_peaks):
+        assert got == expected
+    assert (target / "standard" / standard.name).read_bytes() == standard.read_bytes()
+
+
+def test_calibration_metadata_from_dict_roundtrip(tmp_path) -> None:
+    cal = _calibration_for_persistence()
+    payload = calibration_to_dict(cal, standard_sha256="abc123",
+                                  standard_a_angstrom=4.15689,
+                                  wavelength_angstrom=1.54056,
+                                  created_utc="2026-01-01T00:00:00Z")
+    reconstructed = calibration_from_dict(payload)
+    assert reconstructed.calibrated is True
+    assert reconstructed.matched_peaks == cal.matched_peaks
+    metadata = calibration_metadata_from_dict(payload)
+    assert metadata["created_utc"] == "2026-01-01T00:00:00Z"
+    assert metadata["standard_sha256"] == "abc123"
+    assert metadata["wavelength_angstrom"] == pytest.approx(1.54056)
+    assert metadata["standard_a_angstrom"] == pytest.approx(4.15689)
+
+
+def test_recalibrate_project_preserves_config(tmp_path, monkeypatch) -> None:
+    import json
+    import xrd_toolkit.pipeline as pipeline
+    import xrd_toolkit.project as project_module
+
+    standard = tmp_path / "standard.xy"
+    standard.write_text("updated data\n", encoding="utf-8")
+    project = tmp_path / "project"
+    cfg = ProjectConfig(tube="cu", lambda_kalpha1_A=1.54056,
+                        lambda_kalpha2_A=1.54439, default_wavelength_A=1.54056)
+    config_path = project / "config.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(json.dumps(cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
+    before = config_path.read_bytes()
+    cal = _calibration_for_persistence()
+    monkeypatch.setattr(pipeline, "_run_stages_1_to_3c", lambda *a, **k: (None, a[1], None, None, None, None, None, object()))
+    monkeypatch.setattr(project_module, "calibrate_instrument", lambda *a, **k: cal)
+    spec = StandardSpec(name="explicit", reference_two_theta_deg=(21.3, 30.4),
+                        hkl_labels=("100", "110"), wavelength_angstrom=None)
+    result = recalibrate_project(project, standard_path=standard, standard_spec=spec)
+    assert result.is_file()
+    assert config_path.read_bytes() == before
+    assert (project / "standard" / standard.name).is_file()
+
+
+def test_recalibrate_project_allows_spec_without_wavelength(tmp_path, monkeypatch) -> None:
+    # Regression coverage: explicit reference angles need no wavelength in StandardSpec.
+    import json
+    import xrd_toolkit.pipeline as pipeline
+    import xrd_toolkit.project as project_module
+
+    standard = tmp_path / "standard.xy"
+    standard.write_text("data\n", encoding="utf-8")
+    project = tmp_path / "project"
+    config = ProjectConfig(tube="cu", lambda_kalpha1_A=1.54056,
+                           lambda_kalpha2_A=1.54439, default_wavelength_A=1.54056)
+    project.mkdir()
+    (project / "config.json").write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    cal = _calibration_for_persistence()
+    monkeypatch.setattr(pipeline, "_run_stages_1_to_3c", lambda *a, **k: (None, a[1], None, None, None, None, None, object()))
+    monkeypatch.setattr(project_module, "calibrate_instrument", lambda *a, **k: cal)
+    spec = StandardSpec(name="angles", reference_two_theta_deg=(22.0, 32.0),
+                        wavelength_angstrom=None)
+    assert recalibrate_project(project, standard_path=standard, standard_spec=spec).is_file()
