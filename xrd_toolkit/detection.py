@@ -11,7 +11,13 @@ import numpy as np
 from scipy.signal import find_peaks, peak_prominences, peak_widths, savgol_coeffs
 
 from .config import DetectionConfig, GateRegistry, RadiationConfig, ToolkitConfig
-from .radiation_treatment import StripResult, stage2_net_variance, strip_kalpha2
+from .radiation_treatment import (
+    R_KA,
+    RHO_KA,
+    StripResult,
+    stage2_net_variance,
+    strip_kalpha2,
+)
 
 
 @dataclass(frozen=True)
@@ -663,8 +669,8 @@ def calibrate_false_alarm(
                 x,
                 simulated_net,
                 simulated_var,
-                rho=getattr(strip_result, "rho_used", 0.5),
-                r=getattr(strip_result, "wavelength_ratio_used", 1.002486),
+                rho=getattr(strip_result, "rho_used", RHO_KA),
+                r=getattr(strip_result, "wavelength_ratio_used", R_KA),
                 x_first_usable=strip_result.x_first_usable,
                 config=used_radiation_config,
                 metadata=metadata,

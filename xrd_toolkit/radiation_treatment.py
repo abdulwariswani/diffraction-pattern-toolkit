@@ -15,11 +15,18 @@ import numpy as np
 from scipy.optimize import curve_fit
 
 from .config import GateRegistry, RadiationConfig
- 
-R_KA = 1.002486
-RHO_KA = 0.5
-LAMBDA_KBETA1 = 1.39222
-A_LAB6 = 4.1569
+from .constants import (
+    CU_KALPHA_RATIO,
+    CU_KBETA1_WAVELENGTH_ANGSTROM,
+    DEFAULT_KALPHA2_INTENSITY_RATIO,
+    LAB6_SRM_660C_A_ANGSTROM,
+    poisson_variance_floor,
+)
+
+R_KA = CU_KALPHA_RATIO
+RHO_KA = DEFAULT_KALPHA2_INTENSITY_RATIO
+LAMBDA_KBETA1 = CU_KBETA1_WAVELENGTH_ANGSTROM
+A_LAB6 = LAB6_SRM_660C_A_ANGSTROM
  
  
 @dataclass
@@ -386,7 +393,7 @@ def stage2_net_variance(raw_counts: Sequence[float], stage2: Any) -> np.ndarray:
     g = float(stage2.diagnostics["g"])
     if g <= 0 or not np.isfinite(g):
         raise ValueError("Stage 2 dispersion factor g must be positive and finite.")
-    return np.maximum(g * np.maximum(raw, 1.0), 1.0) + np.maximum(var_background, 0.0)
+    return poisson_variance_floor(raw, g) + np.maximum(var_background, 0.0)
  
  
 def gaussian(x: np.ndarray, amp: float, centre: float,

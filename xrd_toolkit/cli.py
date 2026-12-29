@@ -18,6 +18,11 @@ from typing import Any, Mapping, Optional, Sequence
 
 from .calibration import CalibrationResult, calibrate_instrument
 from .config import CalibrationConfig, GateHalt, GateRegistry, StandardSpec, SCHEMA_VERSION, ToolkitConfig
+from .constants import (
+    LAB6_SRM_660C_A_ANGSTROM,
+    SI_SRM_640F_A_ANGSTROM,
+    TUBE_WAVELENGTHS_ANGSTROM,
+)
 from .geometry import MicrostructureResult, compute_scherrer_or_wh
 from .ingestion import SUPPORTED_TEXT_EXTENSIONS, ingest_scan
 from .pipeline import PipelineResult, _build_standard_config, _run_stages_1_to_3c, run_xrd_analysis
@@ -25,11 +30,7 @@ from .plotting import plot_all, plot_combined
 from .project import ProjectConfig, load_calibration_provenance, load_project, recalibrate_project, save_project
 from .report import write_report
 
-_TUBE_WAVELENGTHS: dict[str, tuple[float, float, float]] = {
-    "cu": (1.54056, 1.54439, 1.39222), "co": (1.78897, 1.79285, 1.62079),
-    "fe": (1.93604, 1.93998, 1.75661), "cr": (2.28970, 2.29361, 2.08487),
-    "mo": (0.70930, 0.71359, 0.63229),
-}
+_TUBE_WAVELENGTHS: dict[str, tuple[float, float, float]] = TUBE_WAVELENGTHS_ANGSTROM
 _LAB6_HKLS = ("100", "110", "111", "200", "210", "211", "220", "300", "310", "311", "222", "320", "321", "400", "410", "411", "331", "420", "421", "332", "422", "500", "510", "511")
 _SI640F_HKLS = ("111", "220", "311", "400", "331", "422", "511", "440", "531", "620", "533", "444", "711", "642", "731")
 
@@ -46,10 +47,10 @@ def _build_standard_spec(spec_name: str, *, a_angstrom: Optional[float] = None,
                          wavelength_angstrom: Optional[float] = None) -> tuple[StandardSpec, float]:
     key = spec_name.lower()
     if key == "lab6":
-        a = float(a_angstrom) if a_angstrom is not None else 4.15689
+        a = float(a_angstrom) if a_angstrom is not None else LAB6_SRM_660C_A_ANGSTROM
         hkls, label = _LAB6_HKLS, "LaB6_SRM_660c"
     elif key == "si640f":
-        a = float(a_angstrom) if a_angstrom is not None else 5.431144
+        a = float(a_angstrom) if a_angstrom is not None else SI_SRM_640F_A_ANGSTROM
         hkls, label = _SI640F_HKLS, "Si_SRM_640f"
     else:
         raise _CLIArgOrInputError(f"Unknown --spec {spec_name!r}; expected 'lab6' or 'si640f'.")

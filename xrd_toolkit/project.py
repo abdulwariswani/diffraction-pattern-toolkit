@@ -17,6 +17,9 @@ import numpy as np
 
 from .calibration import CalibrationResult, MatchedCalibrationPeak, calibrate_instrument
 from .config import (
+    DEFAULT_FALSE_ALARM_RATE,
+    DEFAULT_N_SIM,
+    DEFAULT_SNIP_BIAS_TRIALS,
     BackgroundConfig,
     CalibrationConfig,
     DetectionConfig,
@@ -48,11 +51,11 @@ class ProjectConfig:
     intensity_units: str = "unknown"
     time_per_step_s: Optional[float] = None
     bg_method: str = "auto"
-    snip_bias_trials: int = 8
+    snip_bias_trials: int = DEFAULT_SNIP_BIAS_TRIALS
     snip_half_window: Optional[int] = None
     snr_threshold: Optional[float] = None
-    n_sim: int = 30
-    false_alarm_rate: float = 0.05
+    n_sim: int = DEFAULT_N_SIM
+    false_alarm_rate: float = DEFAULT_FALSE_ALARM_RATE
     calibration_reference: str = "calibration.json"
 
     def to_dict(self) -> dict[str, Any]:
@@ -104,11 +107,11 @@ class ProjectConfig:
             intensity_units=str(meta.get("intensity_units", "unknown")),
             time_per_step_s=(float(meta["time_per_step_s"]) if meta.get("time_per_step_s") is not None else None),
             bg_method=str(bg.get("method", "auto")),
-            snip_bias_trials=int(bg.get("snip_bias_trials", 8)),
+            snip_bias_trials=int(bg.get("snip_bias_trials", DEFAULT_SNIP_BIAS_TRIALS)),
             snip_half_window=(int(bg["snip_half_window"]) if bg.get("snip_half_window") is not None else None),
             snr_threshold=(float(det["snr_threshold"]) if det.get("snr_threshold") is not None else None),
-            n_sim=int(det.get("n_sim", 30)),
-            false_alarm_rate=float(det.get("false_alarm_rate", 0.05)),
+            n_sim=int(det.get("n_sim", DEFAULT_N_SIM)),
+            false_alarm_rate=float(det.get("false_alarm_rate", DEFAULT_FALSE_ALARM_RATE)),
             calibration_reference=str(data.get("calibration_reference", "calibration.json")),
         )
 
