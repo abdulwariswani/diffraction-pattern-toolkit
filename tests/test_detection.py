@@ -322,64 +322,116 @@ def test_detect_peaks_auto_calibrates_by_default() -> None:
     assert "AUTO_CALIBRATION_ASSUMED_NO_KALPHA2_STRIP" in res_fallback.warnings
 
 
-def test_calibrate_false_alarm_fast_path_matches_reference_strip_and_detect() -> None:
-    """PR 2 equivalence: precomputed stencils/SG must match strip_kalpha2 + detect_peaks."""
-    x = np.arange(35.0, 60.0, 0.02)
+@pytest.mark.parametrize(
+    ("kalpha2_mode", "g", "bg_level", "step", "nonuniform", "is_corr", "acf", "status", "smooth_params"),
+    [
+        ("strip", 1.2, 80.0, 0.02, False, True, (0.35, 0.15, 0.05), "raw", None),
+        ("off", 1.0, 80.0, 0.02, False, False, (), "raw", None),
+        ("strip", 1.0, 2.0, 0.02, False, False, (), "raw", None),          # low counts
+        ("strip", 0.5, 50.0, 0.02, False, False, (), "raw", None),         # g < 1
+        ("strip", 2.0, 50.0, 0.02, False, False, (), "raw", None),         # g > 1
+        ("strip", 1.0, 50.0, 1.0, False, False, (), "raw", None),          # coarse step (Kα2 skipped)
+        ("strip", 1.0, 50.0, 0.02, True, False, (), "raw", None),          # non-uniform step
+        ("off", 1.0, 50.0, 0.02, False, False, (), "smoothed", None),      # smoothed, no params
+        ("off", 1.0, 50.0, 0.02, False, False, (), "smoothed", (("window", "5"), ("poly_order", "2"))),
+    ],
+)
+def test_calibrate_false_alarm_fast_path_matches_reference_across_regimes(
+    kalpha2_mode: str,
+    g: float,
+    bg_level: float,
+    step: float,
+    nonuniform: bool,
+    is_corr: bool,
+    acf: tuple[float, ...],
+    status: str,
+    smooth_params: tuple[tuple[str, str], ...] | None,
+) -> None:
+    """PR 2 equivalence: shared fast path matches strip_kalpha2 + detect_peaks across regimes."""
+    from xrd_toolkit.detection import _filter_signal_and_variance, _metadata_smoothing_kernel
+    from xrd_toolkit.radiation_treatment import stage2_net_variance
+
+    x = np.arange(35.0, 60.0, step)
+    if nonuniform:
+        x[len(x) // 2 :] += 0.015
     bg_result = _make_bg_result(
         len(x),
-        g=1.2,
-        is_correlated=True,
-        acf_lags=(1, 2, 3),
-        acf_values=(0.35, 0.15, 0.05),
-        background_level=80.0,
+        g=g,
+        g_lag=g,
+        is_correlated=is_corr,
+        acf_lags=tuple(range(1, len(acf) + 1)),
+        acf_values=acf,
+        scan_processing_status=status,
+        background_level=bg_level,
     )
-    raw = np.full_like(x, 80.0)
+    raw = np.full_like(x, bg_level)
     net = np.zeros_like(x)
-    var = np.full_like(x, 96.0)
+    var = np.full_like(x, max(g * bg_level, 1.0))
     rad_cfg = RadiationConfig(
-        kalpha2_mode="strip",
+        kalpha2_mode=kalpha2_mode,
         lambda_kalpha1=1.54056,
         lambda_kalpha2=1.54439,
     )
-    strip_on = strip_kalpha2(x, net, var, config=rad_cfg)
+    strip_res = strip_kalpha2(x, net, var, config=rad_cfg)
     cfg = ToolkitConfig(
+        metadata=MetadataConfig(
+            scan_processing_status=status,
+            smoothing_method="Savitzky-Golay" if smooth_params else None,
+            smoothing_params=smooth_params,
+        ),
         radiation=rad_cfg,
         detection=DetectionConfig(
-            n_sim=1,
+            n_sim=2,
             seed=123,
-            k_min=2.0,
-            k_max=8.0,
+            k_min=0.0,
+            k_max=10.0,
             k_step=0.25,
             false_alarm_rate=0.5,
         ),
     )
 
     cal = calibrate_false_alarm(
-        x, bg_result, strip_on, raw, config=cfg, radiation_config=rad_cfg
+        x, bg_result, strip_res, raw, config=cfg, radiation_config=rad_cfg
     )
 
-    # Replicate the single draw with the exact reference strip_kalpha2 + detect_peaks
-    from xrd_toolkit.radiation_treatment import stage2_net_variance
+    # Exact reference replay over n_sim=2 draws.
     rng = np.random.default_rng(123)
     mean_counts = np.maximum(bg_result.background, 0.0)
-    size = np.divide(mean_counts, 1.2 - 1.0, out=np.zeros_like(mean_counts), where=mean_counts > 0)
-    sim = np.zeros_like(mean_counts)
-    sim[size > 0.0] = rng.negative_binomial(size[size > 0.0], 1.0 / 1.2)
-    sim_net = sim - mean_counts
-    sim_var = stage2_net_variance(sim, bg_result)
-    ref_strip = strip_kalpha2(
-        x,
-        sim_net,
-        sim_var,
-        rho=strip_on.rho_used,
-        r=strip_on.wavelength_ratio_used,
-        x_first_usable=strip_on.x_first_usable,
-        config=rad_cfg,
-    )
-    ref_det = detect_peaks(
-        x, ref_strip.I1, ref_strip.V1, ref_strip.valid, bg_result, config=cfg, threshold_k=0.0
-    )
-    snrs = np.sort([c.snr for c in ref_det.candidates])
-    expected_detections = len(snrs) - np.searchsorted(snrs, cal.k_grid, side="left")
-    np.testing.assert_array_equal(cal.detections_by_k, expected_detections)
+    smooth_kernel, _ = _metadata_smoothing_kernel(cfg)
+    ref_detections = np.zeros_like(cal.k_grid)
+    for _ in range(2):
+        if g > 1.0:
+            size = np.divide(mean_counts, g - 1.0, out=np.zeros_like(mean_counts), where=mean_counts > 0)
+            sim = np.zeros_like(mean_counts)
+            sim[size > 0.0] = rng.negative_binomial(size[size > 0.0], 1.0 / g)
+        elif g < 1.0:
+            sim = g * rng.poisson(mean_counts / g)
+        else:
+            sim = rng.poisson(mean_counts).astype(float)
+        sim_net = sim - mean_counts
+        sim_var = stage2_net_variance(sim, bg_result)
+        if smooth_kernel is not None:
+            sim_net, sim_var = _filter_signal_and_variance(sim_net, sim_var, smooth_kernel)
+        if strip_res.applied:
+            ref_strip = strip_kalpha2(
+                x,
+                sim_net,
+                sim_var,
+                rho=strip_res.rho_used,
+                r=strip_res.wavelength_ratio_used,
+                x_first_usable=strip_res.x_first_usable,
+                config=RadiationConfig(
+                    kalpha2_mode="strip",
+                    lambda_kalpha1=1.54056,
+                    lambda_kalpha2=1.54439,
+                ),
+            )
+            i1, v1, valid = ref_strip.I1, ref_strip.V1, ref_strip.valid
+        else:
+            i1, v1, valid = sim_net, sim_var, np.ones(len(x), dtype=bool)
+        ref_det = detect_peaks(x, i1, v1, valid, bg_result, config=cfg, threshold_k=0.0)
+        snrs = np.sort([c.snr for c in ref_det.candidates])
+        ref_detections += len(snrs) - np.searchsorted(snrs, cal.k_grid, side="left")
+
+    np.testing.assert_array_equal(cal.detections_by_k, ref_detections)
 

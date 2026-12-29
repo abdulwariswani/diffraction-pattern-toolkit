@@ -214,6 +214,95 @@ def _acf_lag(corr: Any, lag: int) -> float:
     return value if math.isfinite(value) else 0.0
 
 
+@dataclass(frozen=True)
+class _PreparedSGKernel:
+    use_sg: bool
+    window: Optional[int]
+    coeff: np.ndarray
+    coeff_sq: np.ndarray
+    valid_windows: np.ndarray
+    centres_valid: np.ndarray
+    smooth_valid: np.ndarray
+    acf_terms: tuple[tuple[int, float, np.ndarray], ...]
+
+
+def _prepare_sg_kernel(
+    n_pts: int,
+    strip_valid: np.ndarray,
+    window: Optional[int],
+    polyorder: int,
+    corr: Any,
+) -> _PreparedSGKernel:
+    if window is not None and n_pts >= window:
+        half = window // 2
+        coeff = savgol_coeffs(window, polyorder, use="dot")
+        coeff_sq = coeff * coeff
+        mask_windows = np.lib.stride_tricks.sliding_window_view(strip_valid, window)
+        valid_windows = np.all(mask_windows, axis=1)
+        centres_valid = np.arange(half, n_pts - half)[valid_windows]
+        smooth_valid = np.zeros(n_pts, dtype=bool)
+        smooth_valid[centres_valid] = True
+        acf_terms: list[tuple[int, float, np.ndarray]] = []
+        if bool(_corr_value(corr, "is_correlated", False)):
+            for lag in range(1, window):
+                rho_lag = _acf_lag(corr, lag)
+                if rho_lag != 0.0:
+                    acf_terms.append((lag, rho_lag, coeff[:-lag] * coeff[lag:]))
+        return _PreparedSGKernel(
+            use_sg=True,
+            window=window,
+            coeff=coeff,
+            coeff_sq=coeff_sq,
+            valid_windows=valid_windows,
+            centres_valid=centres_valid,
+            smooth_valid=smooth_valid,
+            acf_terms=tuple(acf_terms),
+        )
+    smooth_valid = np.zeros(n_pts, dtype=bool) if window is not None else strip_valid.copy()
+    empty_f = np.empty(0, dtype=float)
+    return _PreparedSGKernel(
+        use_sg=False,
+        window=window,
+        coeff=empty_f,
+        coeff_sq=empty_f,
+        valid_windows=np.empty(0, dtype=bool),
+        centres_valid=np.empty(0, dtype=int),
+        smooth_valid=smooth_valid,
+        acf_terms=(),
+    )
+
+
+def _apply_prepared_sg(
+    signal: np.ndarray,
+    variance: np.ndarray,
+    sg_plan: _PreparedSGKernel,
+) -> tuple[np.ndarray, np.ndarray]:
+    if not sg_plan.use_sg:
+        return signal.copy(), np.sqrt(np.maximum(variance, 1e-12))
+    assert sg_plan.window is not None
+    signal_windows = np.lib.stride_tricks.sliding_window_view(signal, sg_plan.window)
+    variance_windows = np.lib.stride_tricks.sliding_window_view(variance, sg_plan.window)
+    y_smooth = signal.copy()
+    var_white = variance.copy()
+    y_values = signal_windows @ sg_plan.coeff
+    white_values = variance_windows @ sg_plan.coeff_sq
+    if sg_plan.acf_terms:
+        acf_values = white_values.copy()
+        for lag, rho_lag, weights in sg_plan.acf_terms:
+            pair_var = np.sqrt(
+                np.maximum(variance_windows[:, :-lag] * variance_windows[:, lag:], 0.0)
+            )
+            acf_values += 2.0 * rho_lag * (pair_var @ weights)
+        var_valid = np.maximum(
+            acf_values[sg_plan.valid_windows], white_values[sg_plan.valid_windows]
+        )
+    else:
+        var_valid = white_values[sg_plan.valid_windows]
+    y_smooth[sg_plan.centres_valid] = y_values[sg_plan.valid_windows]
+    var_white[sg_plan.centres_valid] = var_valid
+    return y_smooth, np.sqrt(np.maximum(var_white, 1e-12))
+
+
 def _masked_sg(
     signal: np.ndarray,
     variance: np.ndarray,
@@ -222,45 +311,9 @@ def _masked_sg(
     polyorder: int,
     corr: Any,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    coeff = savgol_coeffs(window, polyorder, use="dot")
-    half = window // 2
-    y_smooth = signal.copy()
-    var_white = variance.copy()
-    smoothed_valid = np.zeros(len(signal), dtype=bool)
-    if len(signal) < window:
-        return y_smooth, np.sqrt(np.maximum(var_white, 1e-12)), smoothed_valid
-
-    signal_windows = np.lib.stride_tricks.sliding_window_view(signal, window)
-    variance_windows = np.lib.stride_tricks.sliding_window_view(variance, window)
-    mask_windows = np.lib.stride_tricks.sliding_window_view(strip_valid, window)
-    valid_windows = np.all(mask_windows, axis=1)
-    centres = np.arange(half, len(signal) - half)
-    y_values = signal_windows @ coeff
-    white_values = variance_windows @ (coeff * coeff)
-
-    acf_values = np.zeros_like(white_values)
-    # The covariance expression is O(n*w^2) in arithmetic but vectorized over
-    # scan centres; typical detection windows remain small.
-    acf_values[:] = white_values
-    if bool(_corr_value(corr, "is_correlated", False)):
-        for lag in range(1, window):
-            rho = _acf_lag(corr, lag)
-            if rho == 0.0:
-                continue
-            weights = coeff[:-lag] * coeff[lag:]
-            pair_var = np.sqrt(
-                np.maximum(
-                    variance_windows[:, :-lag] * variance_windows[:, lag:], 0.0
-                )
-            )
-            acf_values += 2.0 * rho * (pair_var @ weights)
-
-    y_smooth[centres[valid_windows]] = y_values[valid_windows]
-    var_white[centres[valid_windows]] = np.maximum(
-        acf_values[valid_windows], white_values[valid_windows]
-    )
-    smoothed_valid[centres[valid_windows]] = True
-    return y_smooth, np.sqrt(np.maximum(var_white, 1e-12)), smoothed_valid
+    plan = _prepare_sg_kernel(len(signal), strip_valid, window, polyorder, corr)
+    y_smooth, sigma_sm = _apply_prepared_sg(signal, variance, plan)
+    return y_smooth, sigma_sm, plan.smooth_valid
 
 
 def _contiguous_runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -268,6 +321,35 @@ def _contiguous_runs(mask: np.ndarray) -> list[tuple[int, int]]:
     starts = np.flatnonzero(~padded[:-1] & padded[1:])
     ends = np.flatnonzero(padded[:-1] & ~padded[1:])
     return [(int(start), int(end)) for start, end in zip(starts, ends)]
+
+
+def _segment_peak_search(
+    segment: np.ndarray, *, min_distance: int, wlen: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Local-maximum search shared by detection and false-alarm simulation.
+
+    Returns ``(peaks, prominences, left_bases, right_bases, n_local_maxima)``
+    where ``peaks`` are segment-local indices sorted ascending.
+    """
+    peak_indices, _ = find_peaks(segment)
+    n_raw = int(len(peak_indices))
+    empty_i = np.empty(0, dtype=int)
+    empty_f = np.empty(0, dtype=float)
+    if n_raw == 0:
+        return empty_i, empty_f, empty_f, empty_f, 0
+    # Preserve the strongest maximum per resolution element.
+    selected: list[int] = []
+    for local_idx in peak_indices[np.argsort(segment[peak_indices])[::-1]]:
+        idx = int(local_idx)
+        if all(abs(idx - kept) >= min_distance for kept in selected):
+            selected.append(idx)
+    peaks = np.asarray(sorted(selected), dtype=int)
+    if not len(peaks):
+        return peaks, empty_f, empty_f, empty_f, n_raw
+    prominences, left_bases, right_bases = peak_prominences(
+        segment, peaks, wlen=max(int(wlen), 3)
+    )
+    return peaks, prominences, left_bases, right_bases, n_raw
 
 
 def _raw_candidates(
@@ -288,23 +370,13 @@ def _raw_candidates(
         if end - start < 3:
             continue
         segment = y_smooth[start:end]
-        peak_indices, _ = find_peaks(segment)
-        raw_count += len(peak_indices)
-        if not len(peak_indices):
-            continue
-        # Preserve the strongest maximum per resolution element.
-        selected: list[int] = []
-        for local_idx in peak_indices[np.argsort(segment[peak_indices])[::-1]]:
-            idx = int(local_idx)
-            if all(abs(idx - kept) >= min_distance for kept in selected):
-                selected.append(idx)
-        peaks = np.asarray(sorted(selected), dtype=int)
         local_wlen = min(wlen, end - start if (end - start) % 2 else end - start - 1)
-        if local_wlen < 3:
-            continue
-        prominences, left_bases, right_bases = peak_prominences(
-            segment, peaks, wlen=local_wlen
+        peaks, prominences, left_bases, right_bases, n_raw = _segment_peak_search(
+            segment, min_distance=min_distance, wlen=local_wlen
         )
+        raw_count += n_raw
+        if local_wlen < 3 or not len(peaks):
+            continue
         widths, _, left_ips, right_ips = peak_widths(
             segment,
             peaks,
@@ -333,21 +405,37 @@ def _raw_candidates(
     return tuple(sorted(candidates, key=lambda item: item.index)), raw_count
 
 
+def _greedy_spaced_keep(
+    scores: np.ndarray, angles: np.ndarray, min_sep: float
+) -> np.ndarray:
+    """Indices accepted by score-descending greedy angular spacing.
+
+    Stable for tied scores, matching ``sorted(..., reverse=True)`` semantics.
+    """
+    order = np.argsort(-np.asarray(scores, dtype=float), kind="stable")
+    accepted: list[int] = []
+    for pos in order:
+        angle = float(angles[int(pos)])
+        if all(abs(angle - float(angles[j])) >= min_sep for j in accepted):
+            accepted.append(int(pos))
+    return np.asarray(accepted, dtype=int)
+
+
 def _apply_significance_and_spacing(
     candidates: Sequence[PeakCandidate], threshold: float, w_min_deg: float
 ) -> tuple[tuple[PeakCandidate, ...], tuple[PeakCandidate, ...]]:
-    accepted: list[PeakCandidate] = []
-    rejected: list[PeakCandidate] = []
     passing = [candidate for candidate in candidates if candidate.snr >= threshold]
-    rejected.extend(candidate for candidate in candidates if candidate.snr < threshold)
-    for candidate in sorted(passing, key=lambda item: item.snr, reverse=True):
-        if all(
-            abs(candidate.two_theta_deg - kept.two_theta_deg) >= w_min_deg
-            for kept in accepted
-        ):
-            accepted.append(candidate)
-        else:
-            rejected.append(candidate)
+    rejected = [candidate for candidate in candidates if candidate.snr < threshold]
+    if passing:
+        scores = np.fromiter((c.snr for c in passing), float, len(passing))
+        angles = np.fromiter((c.two_theta_deg for c in passing), float, len(passing))
+        keep = _greedy_spaced_keep(scores, angles, w_min_deg)
+        keep_mask = np.zeros(len(passing), dtype=bool)
+        keep_mask[keep] = True
+        accepted = [passing[i] for i in np.flatnonzero(keep_mask)]
+        rejected.extend(passing[i] for i in np.flatnonzero(~keep_mask))
+    else:
+        accepted = []
     return (
         tuple(sorted(accepted, key=lambda item: item.two_theta_deg)),
         tuple(sorted(rejected, key=lambda item: item.two_theta_deg)),
@@ -651,15 +739,7 @@ def calibrate_false_alarm(
             if radiation_config is not None
             else RadiationConfig(kalpha2_mode="strip")
         )
-        (
-            strip_active,
-            strip_intensity_ratio,
-            strip_valid_mask,
-            strip_out_idx,
-            strip_j4,
-            strip_w4,
-            strip_w4_sq,
-        ) = _prepare_kalpha2_4pt_stencils(
+        prep = _prepare_kalpha2_4pt_stencils(
             x,
             rho=getattr(strip_result, "rho_used", RHO_KA),
             r=getattr(strip_result, "wavelength_ratio_used", R_KA),
@@ -667,6 +747,13 @@ def calibrate_false_alarm(
             config=used_radiation_config,
             metadata=metadata,
         )
+        strip_active = prep.applied
+        strip_intensity_ratio = prep.intensity_ratio
+        strip_valid_mask = prep.valid
+        strip_out_idx = prep.out_indices
+        strip_j4 = prep.j4_arr
+        strip_w4 = prep.w4_arr
+        strip_w4_sq = prep.w4_sq_arr
     else:
         strip_active = False
         strip_intensity_ratio = 0.0
@@ -689,39 +776,10 @@ def calibrate_false_alarm(
     prominence_floor = float(cfg.prominence_snr_threshold)
     min_distance = max(1, int(round(w_min / dx)))
     wlen = max(3, 2 * int(round(cfg.prominence_window_deg / dx)) + 1)
-
-    if window is not None and len(x) >= window:
-        half = window // 2
-        coeff = savgol_coeffs(window, cfg.sg_polyorder, use="dot")
-        coeff_sq = coeff * coeff
-        mask_windows = np.lib.stride_tricks.sliding_window_view(strip_valid_mask, window)
-        valid_windows = np.all(mask_windows, axis=1)
-        centres_valid = np.arange(half, len(x) - half)[valid_windows]
-        smooth_valid = np.zeros(len(x), dtype=bool)
-        smooth_valid[centres_valid] = True
-        acf_terms: list[tuple[int, float, np.ndarray]] = []
-        if bool(_corr_value(corr, "is_correlated", False)):
-            for lag in range(1, window):
-                rho_lag = _acf_lag(corr, lag)
-                if rho_lag != 0.0:
-                    acf_terms.append((lag, rho_lag, coeff[:-lag] * coeff[lag:]))
-        use_sg = True
-    elif window is not None:
-        coeff = np.empty(0, dtype=float)
-        coeff_sq = np.empty(0, dtype=float)
-        valid_windows = np.empty(0, dtype=bool)
-        centres_valid = np.empty(0, dtype=int)
-        smooth_valid = np.zeros(len(x), dtype=bool)
-        acf_terms = []
-        use_sg = False
-    else:
-        coeff = np.empty(0, dtype=float)
-        coeff_sq = np.empty(0, dtype=float)
-        valid_windows = np.empty(0, dtype=bool)
-        centres_valid = np.empty(0, dtype=int)
-        smooth_valid = strip_valid_mask.copy()
-        acf_terms = []
-        use_sg = False
+    sg_plan = _prepare_sg_kernel(
+        len(x), strip_valid_mask, window, cfg.sg_polyorder, corr
+    )
+    smooth_valid = sg_plan.smooth_valid
 
     valid_runs: list[tuple[int, int, int]] = []
     for start, end in _contiguous_runs(smooth_valid):
@@ -772,46 +830,14 @@ def calibrate_false_alarm(
             i1, v1 = simulated_net, simulated_var
 
         v_det = v1 * g_scale if guard_active else v1
-        if use_sg:
-            signal_windows = np.lib.stride_tricks.sliding_window_view(i1, window)
-            variance_windows = np.lib.stride_tricks.sliding_window_view(v_det, window)
-            y_smooth = i1.copy()
-            var_white = v_det.copy()
-            y_values = signal_windows @ coeff
-            white_values = variance_windows @ coeff_sq
-            if acf_terms:
-                acf_values = white_values.copy()
-                for lag, rho_lag, weights in acf_terms:
-                    pair_var = np.sqrt(
-                        np.maximum(
-                            variance_windows[:, :-lag] * variance_windows[:, lag:],
-                            0.0,
-                        )
-                    )
-                    acf_values += 2.0 * rho_lag * (pair_var @ weights)
-                var_valid = np.maximum(acf_values[valid_windows], white_values[valid_windows])
-            else:
-                var_valid = white_values[valid_windows]
-            y_smooth[centres_valid] = y_values[valid_windows]
-            var_white[centres_valid] = var_valid
-            sigma_sm = np.sqrt(np.maximum(var_white, 1e-12))
-        else:
-            y_smooth = i1
-            sigma_sm = np.sqrt(np.maximum(v_det, 1e-12))
+        y_smooth, sigma_sm = _apply_prepared_sg(i1, v_det, sg_plan)
 
         raw_passing: list[tuple[float, float]] = []
         for start, end, local_wlen in valid_runs:
             segment = y_smooth[start:end]
-            peak_indices, _ = find_peaks(segment)
-            if not len(peak_indices):
-                continue
-            selected: list[int] = []
-            for local_idx in peak_indices[np.argsort(segment[peak_indices])[::-1]]:
-                idx_local = int(local_idx)
-                if all(abs(idx_local - kept) >= min_distance for kept in selected):
-                    selected.append(idx_local)
-            peaks = np.asarray(sorted(selected), dtype=int)
-            prominences, _, _ = peak_prominences(segment, peaks, wlen=local_wlen)
+            peaks, prominences, _, _, _ = _segment_peak_search(
+                segment, min_distance=min_distance, wlen=local_wlen
+            )
             for local_idx, prominence in zip(peaks, prominences):
                 idx_global = start + int(local_idx)
                 sigma = float(sigma_sm[idx_global])
@@ -819,13 +845,12 @@ def calibrate_false_alarm(
                 if z >= prominence_floor and z >= 0.0:
                     raw_passing.append((z, float(x[idx_global])))
 
-        raw_passing.sort(key=lambda item: item[0], reverse=True)
-        accepted_snrs: list[float] = []
-        accepted_angles: list[float] = []
-        for z, angle in raw_passing:
-            if all(abs(angle - kept_angle) >= w_min for kept_angle in accepted_angles):
-                accepted_snrs.append(z)
-                accepted_angles.append(angle)
+        if raw_passing:
+            zs = np.fromiter((p[0] for p in raw_passing), float, len(raw_passing))
+            ang = np.fromiter((p[1] for p in raw_passing), float, len(raw_passing))
+            accepted_snrs = zs[_greedy_spaced_keep(zs, ang, w_min)]
+        else:
+            accepted_snrs = np.empty(0, dtype=float)
 
         snrs_sorted = np.sort(accepted_snrs)
         detections += len(snrs_sorted) - np.searchsorted(
