@@ -157,3 +157,94 @@ def test_detect_and_fit_peaks_preserves_narrow_5sigma_peak_with_background_noise
     assert det["count"] >= 1
     assert len(fitted) == 1
     assert fitted[0]["center"] == pytest.approx(30.0, abs=0.02)
+
+
+def test_v1_config_json_migrates_legacy_defaults_on_load(tmp_path) -> None:
+    """Real v1 config.json saved with old (8, 30, 0.05) defaults must upgrade on load."""
+    import json
+    from xrd_toolkit import CalibrationConfig, GeometryConfig, StandardSpec, ToolkitConfig, calibrate_instrument
+    from xrd_toolkit.constants import LAB6_SRM_660C_A_ANGSTROM
+    from xrd_toolkit.project import PROJECT_SCHEMA_VERSION, load_project, save_project
+
+    standard = tmp_path / "std.xy"
+    standard.write_text("standard\n", encoding="utf-8")
+
+    # Minimal valid CalibrationResult
+    spec = StandardSpec(
+        name="LaB6_SRM_660c",
+        reference_two_theta_deg=(21.358, 30.386),
+        hkl_labels=("100", "110"),
+        wavelength_angstrom=_TUBE_WAVELENGTHS["cu"][0],
+    )
+    from types import SimpleNamespace
+    fit = SimpleNamespace(
+        peaks=(
+            SimpleNamespace(two_theta_deg=21.36, sigma_two_theta=0.001, fwhm_deg=0.1, sigma_fwhm=0.001),
+            SimpleNamespace(two_theta_deg=30.39, sigma_two_theta=0.001, fwhm_deg=0.1, sigma_fwhm=0.001),
+        ),
+        sigma_validated=True,
+    )
+    cal = calibrate_instrument(
+        fit,
+        ToolkitConfig(
+            geometry=GeometryConfig(wavelength_angstrom=_TUBE_WAVELENGTHS["cu"][0]),
+            calibration=CalibrationConfig(standard_path=str(standard), standard_spec=spec),
+        ),
+    )
+
+    proj_dir = tmp_path / "legacy_proj"
+    old_cfg = ProjectConfig(
+        tube="cu",
+        lambda_kalpha1_A=_TUBE_WAVELENGTHS["cu"][0],
+        lambda_kalpha2_A=_TUBE_WAVELENGTHS["cu"][1],
+        default_wavelength_A=_TUBE_WAVELENGTHS["cu"][0],
+        project_schema_version="1",
+        snip_bias_trials=8,
+        n_sim=30,
+        false_alarm_rate=0.05,
+    )
+    save_project(
+        proj_dir,
+        config=old_cfg,
+        calibration=cal,
+        standard_path=standard,
+        standard_a_angstrom=LAB6_SRM_660C_A_ANGSTROM,
+    )
+
+    loaded_cfg, _ = load_project(proj_dir)
+    tk = loaded_cfg.to_toolkit_config()
+    assert tk.background.snip_bias_trials == 40
+    assert tk.detection.n_sim == 500
+    assert tk.detection.false_alarm_rate == 0.01
+
+    # Customized v1 settings must NOT be overwritten
+    custom_proj = tmp_path / "custom_v1_proj"
+    custom_cfg = ProjectConfig(
+        tube="cu",
+        lambda_kalpha1_A=_TUBE_WAVELENGTHS["cu"][0],
+        lambda_kalpha2_A=_TUBE_WAVELENGTHS["cu"][1],
+        default_wavelength_A=_TUBE_WAVELENGTHS["cu"][0],
+        project_schema_version="1",
+        snip_bias_trials=8,
+        n_sim=100,
+        false_alarm_rate=0.05,
+    )
+    save_project(
+        custom_proj,
+        config=custom_cfg,
+        calibration=cal,
+        standard_path=standard,
+        standard_a_angstrom=LAB6_SRM_660C_A_ANGSTROM,
+    )
+    loaded_custom, _ = load_project(custom_proj)
+    assert loaded_custom.n_sim == 100
+
+    # New projects write schema_version == "2"
+    fresh = ProjectConfig(
+        tube="cu",
+        lambda_kalpha1_A=_TUBE_WAVELENGTHS["cu"][0],
+        lambda_kalpha2_A=_TUBE_WAVELENGTHS["cu"][1],
+        default_wavelength_A=_TUBE_WAVELENGTHS["cu"][0],
+    )
+    assert fresh.project_schema_version == PROJECT_SCHEMA_VERSION == "2"
+    assert json.loads((proj_dir / "config.json").read_text(encoding="utf-8"))["schema_version"] == "1"

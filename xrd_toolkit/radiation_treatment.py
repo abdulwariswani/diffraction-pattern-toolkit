@@ -138,13 +138,9 @@ def strip_kalpha2(
     _validate_inputs(x, net, var)
     # A direct legacy call retains the original always-strip behavior. New pipeline
     # callers pass RadiationConfig, whose default auto mode is metadata guarded.
-    cfg = config if config is not None else RadiationConfig(kalpha2_mode="strip")
-    cfg.validate()
+    intensity_ratio, ratio, cfg = _resolve_strip_params(rho, r, config, metadata)
     active_registry = registry if registry is not None else GateRegistry(verbose=False)
     meta = metadata or {}
-    intensity_ratio = cfg.kalpha2_ratio if rho is None else float(rho)
-    if intensity_ratio < 0 or not np.isfinite(intensity_ratio):
-        raise ValueError("rho must be finite and nonnegative.")
 
     mode = cfg.kalpha2_mode
     if mode == "explicit_doublet":
@@ -182,18 +178,7 @@ def strip_kalpha2(
     )
     explicit_presence = status in present_statuses or present_yes
 
-    meta_lambda1 = meta.get("k_alpha1_angstrom", meta.get("lambda_kalpha1"))
-    meta_lambda2 = meta.get("k_alpha2_angstrom", meta.get("lambda_kalpha2"))
-    if (meta_lambda1 is None) != (meta_lambda2 is None):
-        meta_lambda1 = meta_lambda2 = None
-    lambda1 = cfg.lambda_kalpha1 if cfg.lambda_kalpha1 is not None else meta_lambda1
-    lambda2 = cfg.lambda_kalpha2 if cfg.lambda_kalpha2 is not None else meta_lambda2
-    wavelength_ratio = (
-        float(lambda2) / float(lambda1)
-        if lambda1 is not None and lambda2 is not None
-        else None
-    )
-    ratio = float(r) if r is not None else (wavelength_ratio or R_KA)
+    wavelength_ratio = _resolve_wavelength_ratio(cfg, meta)
 
     skip_reason: Optional[str] = None
     mode_used = "rachinger_4pt"
@@ -237,113 +222,288 @@ def strip_kalpha2(
             wavelength_ratio_used=ratio,
         )
 
-    if ratio <= 1.0 or not np.isfinite(ratio):
-        raise ValueError("Kα₂/Kα₁ wavelength ratio r must be finite and > 1.")
-    cutoff = float(x[1] if x_first_usable is None else x_first_usable)
-    if not np.isfinite(cutoff):
-        raise ValueError("x_first_usable must be finite.")
-
-    dxs = np.diff(x)
-    dx = float(np.median(dxs))
-    relative_step_deviation = float(np.max(np.abs(dxs - dx)) / dx)
-    if relative_step_deviation > cfg.uniform_step_rtol:
-        warning = "KALPHA2_SKIPPED_NON_UNIFORM_STEP"
+    prep = _prepare_kalpha2_4pt_stencils(
+        x,
+        rho=rho,
+        r=r,
+        x_first_usable=x_first_usable,
+        config=cfg,
+        metadata=meta,
+    )
+    if not prep.applied:
+        assert prep.skip_warning is not None
         active_registry.gate(
-            "Q3_KALPHA2", "Kα₂ stripping applicability", "skipped",
-            f"relative step deviation <= {cfg.uniform_step_rtol:g}", None,
-            f"relative step deviation={relative_step_deviation:.6g}",
+            "Q3_KALPHA2",
+            "Kα₂ stripping applicability",
+            "skipped",
+            prep.skip_criterion,
+            None,
+            prep.skip_detail,
         )
         return _passthrough_result(
-            x, net, var, warning, active_registry, mode_used="skipped_non_uniform_step"
+            x, net, var, prep.skip_warning, active_registry, mode_used=prep.skip_mode
         )
 
-    source_angles = inverse_kalpha1_angle_deg(x, ratio)
-    shift_steps = (x - source_angles) / dx
-    if float(np.min(shift_steps)) < cfg.min_shift_steps:
-        warning = "KALPHA2_SKIPPED_COARSE_STEP"
-        active_registry.gate(
-            "Q3_KALPHA2", "Kα₂ stripping applicability", "skipped",
-            f"minimum separation >= {cfg.min_shift_steps:g} steps", None,
-            f"minimum separation={float(np.min(shift_steps)):.6g} steps",
-        )
-        return _passthrough_result(
-            x, net, var, warning, active_registry, mode_used="skipped_coarse_step"
-        )
-
-    source_indices = np.flatnonzero(source_angles >= cutoff)
-    if any(
-        _lagrange4(float(source_angles[i]), x)[0] + 4 > i
-        or _linear2(float(source_angles[i]), x)[0] + 2 > i
-        for i in source_indices
-    ):
-        warning = "KALPHA2_SKIPPED_COARSE_STEP"
-        active_registry.gate(
-            "Q3_KALPHA2", "Kα₂ stripping applicability", "skipped",
-            "recursive interpolation stencils strictly before output point", None,
-            "at least one source stencil overlaps its output point",
-        )
-        return _passthrough_result(
-            x, net, var, warning, active_registry, mode_used="skipped_coarse_step"
-        )
- 
-    rec, vrec = net.copy(), var.copy()
+    rec, vrec = _apply_kalpha2_4pt_stencils(
+        net,
+        var,
+        prep.intensity_ratio,
+        prep.out_indices,
+        prep.j4_arr,
+        prep.w4_arr,
+        prep.w4_sq_arr,
+    )
     literal, vliteral = net.copy(), var.copy()
     linear, vlinear = net.copy(), var.copy()
-    valid = np.zeros(len(x), dtype=bool)
- 
-    for i, xi in enumerate(x):
-        x_prev = float(source_angles[i])
-        if x_prev < cutoff:
-            continue
-        j4, w4 = _lagrange4(x_prev, x)
-        j2, w2 = _linear2(x_prev, x)
-        # Both stencils must lie strictly below i. A silent skip here would
-        # leave unstripped holes in the middle of the scan.
-        if j4 + 4 > i or j2 + 2 > i:
-            raise ValueError(
-                f"Scan step is too coarse for recursive stripping at 2θ={xi:.3f}°."
-            )
-        valid[i] = True
-        s4, s2 = slice(j4, j4 + 4), slice(j2, j2 + 2)
- 
-        rec[i] = net[i] - intensity_ratio * np.dot(w4, rec[s4])
-        vrec[i] = var[i] + intensity_ratio**2 * np.dot(w4**2, vrec[s4])
-        literal[i] = net[i] - intensity_ratio * np.dot(w4, net[s4])
-        vliteral[i] = var[i] + intensity_ratio**2 * np.dot(w4**2, var[s4])
-        linear[i] = net[i] - intensity_ratio * np.dot(w2, linear[s2])
-        vlinear[i] = var[i] + intensity_ratio**2 * np.dot(w2**2, vlinear[s2])
- 
-    first = float(x[np.flatnonzero(valid)[0]]) if valid.any() else float("nan")
-    shift_is_integer = bool(
-        np.all(np.abs(shift_steps - np.rint(shift_steps)) < 1e-3)
-    )
-    warnings = () if shift_is_integer else ("NON_INTEGER_KALPHA2_V1_APPROX",)
+    rho_sq = prep.intensity_ratio * prep.intensity_ratio
+    for k in range(len(prep.out_indices)):
+        i = int(prep.out_indices[k])
+        j4 = int(prep.j4_arr[k])
+        j2 = int(prep.j2_arr[k])
+        literal[i] = net[i] - prep.intensity_ratio * float(np.dot(prep.w4_arr[k], net[j4 : j4 + 4]))
+        vliteral[i] = var[i] + rho_sq * float(np.dot(prep.w4_sq_arr[k], var[j4 : j4 + 4]))
+        linear[i] = net[i] - prep.intensity_ratio * float(np.dot(prep.w2_arr[k], linear[j2 : j2 + 2]))
+        vlinear[i] = var[i] + rho_sq * float(np.dot(prep.w2_sq_arr[k], vlinear[j2 : j2 + 2]))
+
+    first = float(x[np.flatnonzero(prep.valid)[0]]) if prep.valid.any() else float("nan")
+    warnings = () if prep.shift_is_integer else ("NON_INTEGER_KALPHA2_V1_APPROX",)
     active_registry.gate(
         "Q3_KALPHA2", "Kα₂ stripping applicability", mode_used,
         "uniform grid and resolvable Kα₁/Kα₂ shift", True,
-        f"minimum shift={float(np.min(shift_steps)):.4g} steps; "
-        f"integer_shift={shift_is_integer}",
+        f"minimum shift={prep.min_shift_steps:.4g} steps; "
+        f"integer_shift={prep.shift_is_integer}",
     )
     return StripResult(
         I1=rec,
         V1=vrec,
-        valid=valid,
+        valid=prep.valid,
         I1_literal=literal,
         V1_literal=vliteral,
         I1_linear=linear,
         V1_linear=vlinear,
         applied=True,
         kalpha2_mode_used=mode_used,
-        shift_is_integer=shift_is_integer,
-        stripping_correlation_unmodeled=not shift_is_integer,
+        shift_is_integer=prep.shift_is_integer,
+        stripping_correlation_unmodeled=not prep.shift_is_integer,
         residual_kalpha2_score=None,
         warnings=warnings,
-        x_first_usable=cutoff,
+        x_first_usable=prep.cutoff,
         first_strippable_angle=first,
         gate_records=tuple(active_registry.to_dicts()),
-        rho_used=intensity_ratio,
-        wavelength_ratio_used=ratio,
+        rho_used=prep.intensity_ratio,
+        wavelength_ratio_used=prep.ratio,
     )
+
+
+def _resolve_wavelength_ratio(
+    cfg: RadiationConfig, meta: dict[str, Any]
+) -> Optional[float]:
+    """Kα₂/Kα₁ wavelength ratio from explicit config or metadata, if known."""
+    meta_lambda1 = meta.get("k_alpha1_angstrom", meta.get("lambda_kalpha1"))
+    meta_lambda2 = meta.get("k_alpha2_angstrom", meta.get("lambda_kalpha2"))
+    if (meta_lambda1 is None) != (meta_lambda2 is None):
+        meta_lambda1 = meta_lambda2 = None
+    lambda1 = cfg.lambda_kalpha1 if cfg.lambda_kalpha1 is not None else meta_lambda1
+    lambda2 = cfg.lambda_kalpha2 if cfg.lambda_kalpha2 is not None else meta_lambda2
+    return (
+        float(lambda2) / float(lambda1)
+        if lambda1 is not None and lambda2 is not None
+        else None
+    )
+
+
+def _resolve_strip_params(
+    rho: Optional[float],
+    r: Optional[float],
+    config: Optional[RadiationConfig],
+    metadata: Optional[dict[str, Any]],
+) -> tuple[float, float, RadiationConfig]:
+    cfg = config if config is not None else RadiationConfig(kalpha2_mode="strip")
+    cfg.validate()
+    meta = metadata or {}
+    intensity_ratio = cfg.kalpha2_ratio if rho is None else float(rho)
+    if intensity_ratio < 0 or not np.isfinite(intensity_ratio):
+        raise ValueError("rho must be finite and nonnegative.")
+    wavelength_ratio = _resolve_wavelength_ratio(cfg, meta)
+    ratio = float(r) if r is not None else (wavelength_ratio or R_KA)
+    return intensity_ratio, ratio, cfg
+
+
+@dataclass(frozen=True)
+class _PreparedKAlpha2Stencils:
+    applied: bool
+    intensity_ratio: float
+    ratio: float
+    cutoff: float
+    valid: np.ndarray
+    out_indices: np.ndarray
+    j4_arr: np.ndarray
+    w4_arr: np.ndarray
+    w4_sq_arr: np.ndarray
+    j2_arr: np.ndarray
+    w2_arr: np.ndarray
+    w2_sq_arr: np.ndarray
+    shift_is_integer: bool
+    min_shift_steps: float
+    skip_warning: Optional[str] = None
+    skip_mode: str = "rachinger_4pt"
+    skip_criterion: str = ""
+    skip_detail: str = ""
+
+
+def _prepare_kalpha2_4pt_stencils(
+    x: np.ndarray,
+    *,
+    rho: Optional[float] = None,
+    r: Optional[float] = None,
+    x_first_usable: Optional[float] = None,
+    config: Optional[RadiationConfig] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> _PreparedKAlpha2Stencils:
+    """Single source of truth for Kα₂ applicability checks and interpolation stencils."""
+    intensity_ratio, ratio, cfg = _resolve_strip_params(rho, r, config, metadata)
+    if ratio <= 1.0 or not np.isfinite(ratio):
+        raise ValueError("Kα₂/Kα₁ wavelength ratio r must be finite and > 1.")
+    cutoff = float(x[1] if x_first_usable is None else x_first_usable)
+    if not np.isfinite(cutoff):
+        raise ValueError("x_first_usable must be finite.")
+
+    ones_valid = np.ones(len(x), dtype=bool)
+    empty_i = np.empty(0, dtype=int)
+    empty_w4 = np.empty((0, 4), dtype=float)
+    empty_w2 = np.empty((0, 2), dtype=float)
+
+    dxs = np.diff(x)
+    dx = float(np.median(dxs))
+    relative_step_deviation = float(np.max(np.abs(dxs - dx)) / dx)
+    if relative_step_deviation > cfg.uniform_step_rtol:
+        return _PreparedKAlpha2Stencils(
+            applied=False,
+            intensity_ratio=intensity_ratio,
+            ratio=ratio,
+            cutoff=cutoff,
+            valid=ones_valid,
+            out_indices=empty_i,
+            j4_arr=empty_i,
+            w4_arr=empty_w4,
+            w4_sq_arr=empty_w4,
+            j2_arr=empty_i,
+            w2_arr=empty_w2,
+            w2_sq_arr=empty_w2,
+            shift_is_integer=True,
+            min_shift_steps=0.0,
+            skip_warning="KALPHA2_SKIPPED_NON_UNIFORM_STEP",
+            skip_mode="skipped_non_uniform_step",
+            skip_criterion=f"relative step deviation <= {cfg.uniform_step_rtol:g}",
+            skip_detail=f"relative step deviation={relative_step_deviation:.6g}",
+        )
+
+    source_angles = inverse_kalpha1_angle_deg(x, ratio)
+    shift_steps = (x - source_angles) / dx
+    min_shift = float(np.min(shift_steps))
+    if min_shift < cfg.min_shift_steps:
+        return _PreparedKAlpha2Stencils(
+            applied=False,
+            intensity_ratio=intensity_ratio,
+            ratio=ratio,
+            cutoff=cutoff,
+            valid=ones_valid,
+            out_indices=empty_i,
+            j4_arr=empty_i,
+            w4_arr=empty_w4,
+            w4_sq_arr=empty_w4,
+            j2_arr=empty_i,
+            w2_arr=empty_w2,
+            w2_sq_arr=empty_w2,
+            shift_is_integer=True,
+            min_shift_steps=min_shift,
+            skip_warning="KALPHA2_SKIPPED_COARSE_STEP",
+            skip_mode="skipped_coarse_step",
+            skip_criterion=f"minimum separation >= {cfg.min_shift_steps:g} steps",
+            skip_detail=f"minimum separation={min_shift:.6g} steps",
+        )
+
+    valid = np.zeros(len(x), dtype=bool)
+    out_indices: list[int] = []
+    j4_list: list[int] = []
+    w4_list: list[np.ndarray] = []
+    j2_list: list[int] = []
+    w2_list: list[np.ndarray] = []
+
+    for i in range(len(x)):
+        x_prev = float(source_angles[i])
+        if x_prev < cutoff:
+            continue
+        j4, w4 = _lagrange4(x_prev, x)
+        j2, w2 = _linear2(x_prev, x)
+        if j4 + 4 > i or j2 + 2 > i:
+            return _PreparedKAlpha2Stencils(
+                applied=False,
+                intensity_ratio=intensity_ratio,
+                ratio=ratio,
+                cutoff=cutoff,
+                valid=ones_valid,
+                out_indices=empty_i,
+                j4_arr=empty_i,
+                w4_arr=empty_w4,
+                w4_sq_arr=empty_w4,
+                j2_arr=empty_i,
+                w2_arr=empty_w2,
+                w2_sq_arr=empty_w2,
+                shift_is_integer=True,
+                min_shift_steps=min_shift,
+                skip_warning="KALPHA2_SKIPPED_COARSE_STEP",
+                skip_mode="skipped_coarse_step",
+                skip_criterion="recursive interpolation stencils strictly before output point",
+                skip_detail="at least one source stencil overlaps its output point",
+            )
+        valid[i] = True
+        out_indices.append(i)
+        j4_list.append(j4)
+        w4_list.append(w4)
+        j2_list.append(j2)
+        w2_list.append(w2)
+
+    w4_arr = np.vstack(w4_list) if w4_list else empty_w4
+    w2_arr = np.vstack(w2_list) if w2_list else empty_w2
+    shift_is_integer = bool(np.all(np.abs(shift_steps - np.rint(shift_steps)) < 1e-3))
+    return _PreparedKAlpha2Stencils(
+        applied=True,
+        intensity_ratio=intensity_ratio,
+        ratio=ratio,
+        cutoff=cutoff,
+        valid=valid,
+        out_indices=np.asarray(out_indices, dtype=int),
+        j4_arr=np.asarray(j4_list, dtype=int),
+        w4_arr=w4_arr,
+        w4_sq_arr=w4_arr * w4_arr,
+        j2_arr=np.asarray(j2_list, dtype=int),
+        w2_arr=w2_arr,
+        w2_sq_arr=w2_arr * w2_arr,
+        shift_is_integer=shift_is_integer,
+        min_shift_steps=min_shift,
+    )
+
+
+def _apply_kalpha2_4pt_stencils(
+    net: np.ndarray,
+    var: np.ndarray,
+    intensity_ratio: float,
+    out_indices: np.ndarray,
+    j4_arr: np.ndarray,
+    w4_arr: np.ndarray,
+    w4_sq_arr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Execute recursive 4-point K-alpha-2 subtraction using precomputed stencils."""
+    rec = net.copy()
+    vrec = var.copy()
+    rho_sq = intensity_ratio * intensity_ratio
+    for k in range(len(out_indices)):
+        i = int(out_indices[k])
+        j = int(j4_arr[k])
+        rec[i] = net[i] - intensity_ratio * float(np.dot(w4_arr[k], rec[j : j + 4]))
+        vrec[i] = var[i] + rho_sq * float(np.dot(w4_sq_arr[k], vrec[j : j + 4]))
+    return rec, vrec
 
 
 def _passthrough_result(

@@ -32,7 +32,26 @@ from .config import (
     ToolkitConfig,
 )
 
-PROJECT_SCHEMA_VERSION = "1"
+PROJECT_SCHEMA_VERSION = "2"
+
+# v1 config.json files baked in the old "fast" shortcut statistical defaults.
+# On load, a stored value equal to its legacy sentinel is treated as untouched
+# and upgraded to the canonical default; customized values are preserved.
+_LEGACY_PROJECT_SCHEMA_VERSION = "1"
+_LEGACY_SNIP_BIAS_TRIALS = 8
+_LEGACY_N_SIM = 30
+_LEGACY_FALSE_ALARM_RATE = 0.05
+
+
+def _migrated_stat(
+    raw: Any, legacy_sentinel: float, canonical: Any, *, legacy: bool, cast: type
+) -> Any:
+    """Return ``canonical`` for missing keys and untouched v1 sentinel values."""
+    if raw is None:
+        return canonical
+    if legacy and float(raw) == float(legacy_sentinel):
+        return canonical
+    return cast(raw)
 
 
 @dataclass(frozen=True)
@@ -94,8 +113,10 @@ class ProjectConfig:
         meta = data.get("metadata_defaults", {})
         bg = data.get("background_defaults", {})
         det = data.get("detection_defaults", {})
+        raw_version = data.get("schema_version")
+        legacy_v1 = raw_version is None or str(raw_version) == _LEGACY_PROJECT_SCHEMA_VERSION
         return cls(
-            project_schema_version=str(data.get("schema_version", PROJECT_SCHEMA_VERSION)),
+            project_schema_version=PROJECT_SCHEMA_VERSION,
             tube=str(inst["tube"]),
             lambda_kalpha1_A=float(inst["lambda_kalpha1_A"]),
             lambda_kalpha2_A=float(inst["lambda_kalpha2_A"]),
@@ -107,11 +128,20 @@ class ProjectConfig:
             intensity_units=str(meta.get("intensity_units", "unknown")),
             time_per_step_s=(float(meta["time_per_step_s"]) if meta.get("time_per_step_s") is not None else None),
             bg_method=str(bg.get("method", "auto")),
-            snip_bias_trials=int(bg.get("snip_bias_trials", DEFAULT_SNIP_BIAS_TRIALS)),
+            snip_bias_trials=_migrated_stat(
+                bg.get("snip_bias_trials"), _LEGACY_SNIP_BIAS_TRIALS,
+                DEFAULT_SNIP_BIAS_TRIALS, legacy=legacy_v1, cast=int,
+            ),
             snip_half_window=(int(bg["snip_half_window"]) if bg.get("snip_half_window") is not None else None),
             snr_threshold=(float(det["snr_threshold"]) if det.get("snr_threshold") is not None else None),
-            n_sim=int(det.get("n_sim", DEFAULT_N_SIM)),
-            false_alarm_rate=float(det.get("false_alarm_rate", DEFAULT_FALSE_ALARM_RATE)),
+            n_sim=_migrated_stat(
+                det.get("n_sim"), _LEGACY_N_SIM, DEFAULT_N_SIM,
+                legacy=legacy_v1, cast=int,
+            ),
+            false_alarm_rate=_migrated_stat(
+                det.get("false_alarm_rate"), _LEGACY_FALSE_ALARM_RATE,
+                DEFAULT_FALSE_ALARM_RATE, legacy=legacy_v1, cast=float,
+            ),
             calibration_reference=str(data.get("calibration_reference", "calibration.json")),
         )
 
