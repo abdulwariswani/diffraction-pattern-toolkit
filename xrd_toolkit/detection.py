@@ -15,8 +15,9 @@ from .radiation_treatment import (
     R_KA,
     RHO_KA,
     StripResult,
+    _apply_kalpha2_4pt_stencils,
+    _prepare_kalpha2_4pt_stencils,
     stage2_net_variance,
-    strip_kalpha2,
 )
 
 
@@ -608,6 +609,8 @@ def calibrate_false_alarm(
     background = np.asarray(stage2_result.background, dtype=float)
     if x.ndim != 1 or raw.shape != x.shape or background.shape != x.shape:
         raise ValueError("x_deg, raw_counts, and Stage 2 background must have matching shape.")
+    if len(x) < 3 or not np.all(np.isfinite(x)) or np.any(np.diff(x) <= 0.0):
+        raise ValueError("x_deg must be finite, strictly increasing, and contain >= 3 points.")
     if not np.all(np.isfinite(raw)) or np.any(raw < 0.0):
         raise ValueError("raw_counts must be finite and nonnegative.")
     count = cfg.n_sim if n_sim is None else int(n_sim)
@@ -639,14 +642,110 @@ def calibrate_false_alarm(
     if status in {"smoothed", "rebinned"} and smooth_kernel is None:
         warnings.append(smooth_warning or "NULL_ASSUMES_WHITE_OR_CONFIGURED_NOISE")
 
+    # Precompute K-alpha-2 stripping operator (invariant across Monte Carlo draws).
+    if strip_result.applied:
+        if len(x) < 5:
+            raise ValueError("x, net, and variance must have equal length (at least 5).")
+        used_radiation_config = (
+            replace(radiation_config, kalpha2_mode="strip")
+            if radiation_config is not None
+            else RadiationConfig(kalpha2_mode="strip")
+        )
+        (
+            strip_active,
+            strip_intensity_ratio,
+            strip_valid_mask,
+            strip_out_idx,
+            strip_j4,
+            strip_w4,
+            strip_w4_sq,
+        ) = _prepare_kalpha2_4pt_stencils(
+            x,
+            rho=getattr(strip_result, "rho_used", RHO_KA),
+            r=getattr(strip_result, "wavelength_ratio_used", R_KA),
+            x_first_usable=strip_result.x_first_usable,
+            config=used_radiation_config,
+            metadata=metadata,
+        )
+    else:
+        strip_active = False
+        strip_intensity_ratio = 0.0
+        strip_valid_mask = np.ones(len(x), dtype=bool)
+        strip_out_idx = np.empty(0, dtype=int)
+        strip_j4 = np.empty(0, dtype=int)
+        strip_w4 = np.empty((0, 4), dtype=float)
+        strip_w4_sq = np.empty((0, 4), dtype=float)
+
+    # Precompute detection SG kernel, noise scaling, and search spans once.
+    uniform, dx = _grid_uniform(x, cfg.uniform_step_rtol)
+    if dx <= 0.0:
+        raise ValueError("x_deg must have positive median step spacing.")
+    w_min = resolve_w_min_deg(config, dx)
+    window, _ = derive_sg_window(config, w_min, dx, len(x), uniform)
+    g_det, guard_active = compute_detection_noise_scale(stage2_result, config)
+    g_point = max(float(getattr(stage2_result, "g", 1.0)), 1e-12)
+    g_scale = g_det / g_point
+    corr = _correlation_result(stage2_result)
+    prominence_floor = float(cfg.prominence_snr_threshold)
+    min_distance = max(1, int(round(w_min / dx)))
+    wlen = max(3, 2 * int(round(cfg.prominence_window_deg / dx)) + 1)
+
+    if window is not None and len(x) >= window:
+        half = window // 2
+        coeff = savgol_coeffs(window, cfg.sg_polyorder, use="dot")
+        coeff_sq = coeff * coeff
+        mask_windows = np.lib.stride_tricks.sliding_window_view(strip_valid_mask, window)
+        valid_windows = np.all(mask_windows, axis=1)
+        centres_valid = np.arange(half, len(x) - half)[valid_windows]
+        smooth_valid = np.zeros(len(x), dtype=bool)
+        smooth_valid[centres_valid] = True
+        acf_terms: list[tuple[int, float, np.ndarray]] = []
+        if bool(_corr_value(corr, "is_correlated", False)):
+            for lag in range(1, window):
+                rho_lag = _acf_lag(corr, lag)
+                if rho_lag != 0.0:
+                    acf_terms.append((lag, rho_lag, coeff[:-lag] * coeff[lag:]))
+        use_sg = True
+    elif window is not None:
+        coeff = np.empty(0, dtype=float)
+        coeff_sq = np.empty(0, dtype=float)
+        valid_windows = np.empty(0, dtype=bool)
+        centres_valid = np.empty(0, dtype=int)
+        smooth_valid = np.zeros(len(x), dtype=bool)
+        acf_terms = []
+        use_sg = False
+    else:
+        coeff = np.empty(0, dtype=float)
+        coeff_sq = np.empty(0, dtype=float)
+        valid_windows = np.empty(0, dtype=bool)
+        centres_valid = np.empty(0, dtype=int)
+        smooth_valid = strip_valid_mask.copy()
+        acf_terms = []
+        use_sg = False
+
+    valid_runs: list[tuple[int, int, int]] = []
+    for start, end in _contiguous_runs(smooth_valid):
+        seg_len = end - start
+        if seg_len < 3:
+            continue
+        local_wlen = min(wlen, seg_len if seg_len % 2 else seg_len - 1)
+        if local_wlen >= 3:
+            valid_runs.append((start, end, local_wlen))
+
+    nb_size = (
+        np.divide(mean_counts, g - 1.0, out=np.zeros_like(mean_counts), where=mean_counts > 0)
+        if g > 1.0
+        else None
+    )
+    nb_prob = (1.0 / g) if g > 1.0 else None
+
     detections = np.zeros(len(thresholds), dtype=float)
-    null_registry = GateRegistry(verbose=False)
     for _ in range(count):
         if g > 1.0:
-            size = np.divide(mean_counts, g - 1.0, out=np.zeros_like(mean_counts), where=mean_counts > 0)
+            assert nb_size is not None and nb_prob is not None
             simulated = np.zeros_like(mean_counts)
-            positive = size > 0.0
-            simulated[positive] = rng.negative_binomial(size[positive], 1.0 / g)
+            pos_mask = nb_size > 0.0
+            simulated[pos_mask] = rng.negative_binomial(nb_size[pos_mask], nb_prob)
         elif g < 1.0:
             simulated = g * rng.poisson(mean_counts / g)
         else:
@@ -659,55 +758,76 @@ def calibrate_false_alarm(
                 simulated_net, simulated_var, smooth_kernel
             )
 
-        if strip_result.applied:
-            used_radiation_config = (
-                replace(radiation_config, kalpha2_mode="strip")
-                if radiation_config is not None
-                else RadiationConfig(kalpha2_mode="strip")
-            )
-            null_strip = strip_kalpha2(
-                x,
+        if strip_active:
+            i1, v1 = _apply_kalpha2_4pt_stencils(
                 simulated_net,
                 simulated_var,
-                rho=getattr(strip_result, "rho_used", RHO_KA),
-                r=getattr(strip_result, "wavelength_ratio_used", R_KA),
-                x_first_usable=strip_result.x_first_usable,
-                config=used_radiation_config,
-                metadata=metadata,
-                registry=GateRegistry(verbose=False),
+                strip_intensity_ratio,
+                strip_out_idx,
+                strip_j4,
+                strip_w4,
+                strip_w4_sq,
             )
         else:
-            null_strip = StripResult(
-                I1=simulated_net,
-                V1=simulated_var,
-                valid=np.ones(len(x), dtype=bool),
-                I1_literal=simulated_net,
-                V1_literal=simulated_var,
-                I1_linear=simulated_net,
-                V1_linear=simulated_var,
-                applied=False,
-                kalpha2_mode_used="off",
-                shift_is_integer=True,
-                stripping_correlation_unmodeled=False,
-                residual_kalpha2_score=None,
-                warnings=(),
-                x_first_usable=float(x[0]),
-                first_strippable_angle=float("nan"),
-            )
+            i1, v1 = simulated_net, simulated_var
 
-        candidates_result = detect_peaks(
-            x,
-            null_strip.I1,
-            null_strip.V1,
-            null_strip.valid,
-            stage2_result,
-            config,
-            null_registry,
-            threshold_k=0.0,
-        )
-        # candidates_result.candidates is already a greedy-spaced set ordered
-        # by descending SNR, so raising threshold only drops its tail.
-        snrs_sorted = np.sort([c.snr for c in candidates_result.candidates])
+        v_det = v1 * g_scale if guard_active else v1
+        if use_sg:
+            signal_windows = np.lib.stride_tricks.sliding_window_view(i1, window)
+            variance_windows = np.lib.stride_tricks.sliding_window_view(v_det, window)
+            y_smooth = i1.copy()
+            var_white = v_det.copy()
+            y_values = signal_windows @ coeff
+            white_values = variance_windows @ coeff_sq
+            if acf_terms:
+                acf_values = white_values.copy()
+                for lag, rho_lag, weights in acf_terms:
+                    pair_var = np.sqrt(
+                        np.maximum(
+                            variance_windows[:, :-lag] * variance_windows[:, lag:],
+                            0.0,
+                        )
+                    )
+                    acf_values += 2.0 * rho_lag * (pair_var @ weights)
+                var_valid = np.maximum(acf_values[valid_windows], white_values[valid_windows])
+            else:
+                var_valid = white_values[valid_windows]
+            y_smooth[centres_valid] = y_values[valid_windows]
+            var_white[centres_valid] = var_valid
+            sigma_sm = np.sqrt(np.maximum(var_white, 1e-12))
+        else:
+            y_smooth = i1
+            sigma_sm = np.sqrt(np.maximum(v_det, 1e-12))
+
+        raw_passing: list[tuple[float, float]] = []
+        for start, end, local_wlen in valid_runs:
+            segment = y_smooth[start:end]
+            peak_indices, _ = find_peaks(segment)
+            if not len(peak_indices):
+                continue
+            selected: list[int] = []
+            for local_idx in peak_indices[np.argsort(segment[peak_indices])[::-1]]:
+                idx_local = int(local_idx)
+                if all(abs(idx_local - kept) >= min_distance for kept in selected):
+                    selected.append(idx_local)
+            peaks = np.asarray(sorted(selected), dtype=int)
+            prominences, _, _ = peak_prominences(segment, peaks, wlen=local_wlen)
+            for local_idx, prominence in zip(peaks, prominences):
+                idx_global = start + int(local_idx)
+                sigma = float(sigma_sm[idx_global])
+                z = float(prominence / sigma) if sigma > 0.0 else float("inf")
+                if z >= prominence_floor and z >= 0.0:
+                    raw_passing.append((z, float(x[idx_global])))
+
+        raw_passing.sort(key=lambda item: item[0], reverse=True)
+        accepted_snrs: list[float] = []
+        accepted_angles: list[float] = []
+        for z, angle in raw_passing:
+            if all(abs(angle - kept_angle) >= w_min for kept_angle in accepted_angles):
+                accepted_snrs.append(z)
+                accepted_angles.append(angle)
+
+        snrs_sorted = np.sort(accepted_snrs)
         detections += len(snrs_sorted) - np.searchsorted(
             snrs_sorted, thresholds, side="left"
         )

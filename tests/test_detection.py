@@ -321,3 +321,65 @@ def test_detect_peaks_auto_calibrates_by_default() -> None:
     assert res_fallback.calibration is not None
     assert "AUTO_CALIBRATION_ASSUMED_NO_KALPHA2_STRIP" in res_fallback.warnings
 
+
+def test_calibrate_false_alarm_fast_path_matches_reference_strip_and_detect() -> None:
+    """PR 2 equivalence: precomputed stencils/SG must match strip_kalpha2 + detect_peaks."""
+    x = np.arange(35.0, 60.0, 0.02)
+    bg_result = _make_bg_result(
+        len(x),
+        g=1.2,
+        is_correlated=True,
+        acf_lags=(1, 2, 3),
+        acf_values=(0.35, 0.15, 0.05),
+        background_level=80.0,
+    )
+    raw = np.full_like(x, 80.0)
+    net = np.zeros_like(x)
+    var = np.full_like(x, 96.0)
+    rad_cfg = RadiationConfig(
+        kalpha2_mode="strip",
+        lambda_kalpha1=1.54056,
+        lambda_kalpha2=1.54439,
+    )
+    strip_on = strip_kalpha2(x, net, var, config=rad_cfg)
+    cfg = ToolkitConfig(
+        radiation=rad_cfg,
+        detection=DetectionConfig(
+            n_sim=1,
+            seed=123,
+            k_min=2.0,
+            k_max=8.0,
+            k_step=0.25,
+            false_alarm_rate=0.5,
+        ),
+    )
+
+    cal = calibrate_false_alarm(
+        x, bg_result, strip_on, raw, config=cfg, radiation_config=rad_cfg
+    )
+
+    # Replicate the single draw with the exact reference strip_kalpha2 + detect_peaks
+    from xrd_toolkit.radiation_treatment import stage2_net_variance
+    rng = np.random.default_rng(123)
+    mean_counts = np.maximum(bg_result.background, 0.0)
+    size = np.divide(mean_counts, 1.2 - 1.0, out=np.zeros_like(mean_counts), where=mean_counts > 0)
+    sim = np.zeros_like(mean_counts)
+    sim[size > 0.0] = rng.negative_binomial(size[size > 0.0], 1.0 / 1.2)
+    sim_net = sim - mean_counts
+    sim_var = stage2_net_variance(sim, bg_result)
+    ref_strip = strip_kalpha2(
+        x,
+        sim_net,
+        sim_var,
+        rho=strip_on.rho_used,
+        r=strip_on.wavelength_ratio_used,
+        x_first_usable=strip_on.x_first_usable,
+        config=rad_cfg,
+    )
+    ref_det = detect_peaks(
+        x, ref_strip.I1, ref_strip.V1, ref_strip.valid, bg_result, config=cfg, threshold_k=0.0
+    )
+    snrs = np.sort([c.snr for c in ref_det.candidates])
+    expected_detections = len(snrs) - np.searchsorted(snrs, cal.k_grid, side="left")
+    np.testing.assert_array_equal(cal.detections_by_k, expected_detections)
+

@@ -346,6 +346,135 @@ def strip_kalpha2(
     )
 
 
+def _resolve_strip_params(
+    rho: Optional[float],
+    r: Optional[float],
+    config: Optional[RadiationConfig],
+    metadata: Optional[dict[str, Any]],
+) -> tuple[float, float, RadiationConfig]:
+    cfg = config if config is not None else RadiationConfig(kalpha2_mode="strip")
+    cfg.validate()
+    meta = metadata or {}
+    intensity_ratio = cfg.kalpha2_ratio if rho is None else float(rho)
+    if intensity_ratio < 0 or not np.isfinite(intensity_ratio):
+        raise ValueError("rho must be finite and nonnegative.")
+
+    meta_lambda1 = meta.get("k_alpha1_angstrom", meta.get("lambda_kalpha1"))
+    meta_lambda2 = meta.get("k_alpha2_angstrom", meta.get("lambda_kalpha2"))
+    if (meta_lambda1 is None) != (meta_lambda2 is None):
+        meta_lambda1 = meta_lambda2 = None
+    lambda1 = cfg.lambda_kalpha1 if cfg.lambda_kalpha1 is not None else meta_lambda1
+    lambda2 = cfg.lambda_kalpha2 if cfg.lambda_kalpha2 is not None else meta_lambda2
+    wavelength_ratio = (
+        float(lambda2) / float(lambda1)
+        if lambda1 is not None and lambda2 is not None
+        else None
+    )
+    ratio = float(r) if r is not None else (wavelength_ratio or R_KA)
+    if ratio <= 1.0 or not np.isfinite(ratio):
+        raise ValueError("Kα₂/Kα₁ wavelength ratio r must be finite and > 1.")
+    return intensity_ratio, ratio, cfg
+
+
+def _prepare_kalpha2_4pt_stencils(
+    x: np.ndarray,
+    *,
+    rho: Optional[float] = None,
+    r: Optional[float] = None,
+    x_first_usable: Optional[float] = None,
+    config: Optional[RadiationConfig] = None,
+    metadata: Optional[dict[str, Any]] = None,
+) -> tuple[bool, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute invariant 4-point Lagrange stencils for repeated recursive stripping."""
+    intensity_ratio, ratio, cfg = _resolve_strip_params(rho, r, config, metadata)
+    cutoff = float(x[1] if x_first_usable is None else x_first_usable)
+    if not np.isfinite(cutoff):
+        raise ValueError("x_first_usable must be finite.")
+
+    dxs = np.diff(x)
+    dx = float(np.median(dxs))
+    if float(np.max(np.abs(dxs - dx)) / dx) > cfg.uniform_step_rtol:
+        return (
+            False,
+            intensity_ratio,
+            np.ones(len(x), dtype=bool),
+            np.empty(0, dtype=int),
+            np.empty(0, dtype=int),
+            np.empty((0, 4), dtype=float),
+            np.empty((0, 4), dtype=float),
+        )
+
+    source_angles = inverse_kalpha1_angle_deg(x, ratio)
+    shift_steps = (x - source_angles) / dx
+    if float(np.min(shift_steps)) < cfg.min_shift_steps:
+        return (
+            False,
+            intensity_ratio,
+            np.ones(len(x), dtype=bool),
+            np.empty(0, dtype=int),
+            np.empty(0, dtype=int),
+            np.empty((0, 4), dtype=float),
+            np.empty((0, 4), dtype=float),
+        )
+
+    valid = np.zeros(len(x), dtype=bool)
+    out_indices: list[int] = []
+    j4_list: list[int] = []
+    w4_list: list[np.ndarray] = []
+    for i in range(len(x)):
+        x_prev = float(source_angles[i])
+        if x_prev < cutoff:
+            continue
+        j4, w4 = _lagrange4(x_prev, x)
+        j2, _ = _linear2(x_prev, x)
+        if j4 + 4 > i or j2 + 2 > i:
+            return (
+                False,
+                intensity_ratio,
+                np.ones(len(x), dtype=bool),
+                np.empty(0, dtype=int),
+                np.empty(0, dtype=int),
+                np.empty((0, 4), dtype=float),
+                np.empty((0, 4), dtype=float),
+            )
+        valid[i] = True
+        out_indices.append(i)
+        j4_list.append(j4)
+        w4_list.append(w4)
+
+    w4_arr = np.vstack(w4_list) if w4_list else np.empty((0, 4), dtype=float)
+    return (
+        True,
+        intensity_ratio,
+        valid,
+        np.asarray(out_indices, dtype=int),
+        np.asarray(j4_list, dtype=int),
+        w4_arr,
+        w4_arr * w4_arr,
+    )
+
+
+def _apply_kalpha2_4pt_stencils(
+    net: np.ndarray,
+    var: np.ndarray,
+    intensity_ratio: float,
+    out_indices: np.ndarray,
+    j4_arr: np.ndarray,
+    w4_arr: np.ndarray,
+    w4_sq_arr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Execute recursive 4-point K-alpha-2 subtraction using precomputed stencils."""
+    rec = net.copy()
+    vrec = var.copy()
+    rho_sq = intensity_ratio * intensity_ratio
+    for k in range(len(out_indices)):
+        i = int(out_indices[k])
+        j = int(j4_arr[k])
+        rec[i] = net[i] - intensity_ratio * float(np.dot(w4_arr[k], rec[j : j + 4]))
+        vrec[i] = var[i] + rho_sq * float(np.dot(w4_sq_arr[k], vrec[j : j + 4]))
+    return rec, vrec
+
+
 def _passthrough_result(
     x: np.ndarray,
     net: np.ndarray,
