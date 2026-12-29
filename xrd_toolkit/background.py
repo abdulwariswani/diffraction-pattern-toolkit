@@ -13,6 +13,7 @@ from scipy.ndimage import binary_dilation
 from scipy.signal import find_peaks, peak_widths, savgol_coeffs, savgol_filter
 
 from .config import BackgroundConfig, GateRegistry, Provenance, ProvenanceEntry
+from .constants import poisson_variance_floor
 from .ingestion import ScanData
 from .preprocessing import PreprocessedScan
 
@@ -228,7 +229,7 @@ def fit_chebyshev_lmfit(
     result = None
 
     for _ in range(2):
-        sigma_fit = np.sqrt(np.maximum(g * current[mask_arr], 1.0))
+        sigma_fit = np.sqrt(poisson_variance_floor(current[mask_arr], g))
         weights_fit = 1.0 / sigma_fit
 
         def _residual(p: Any) -> np.ndarray:
@@ -259,7 +260,7 @@ def fit_chebyshev_lmfit(
         np.einsum("ij,jk,ik->i", basis, covariance, basis),
         0.0,
     )
-    sigma_bg = np.sqrt(np.maximum(g * background[mask_arr], 1.0))
+    sigma_bg = np.sqrt(poisson_variance_floor(background[mask_arr], g))
     residual = (y_fit - background[mask_arr]) / sigma_bg
     chi2 = float(residual @ residual)
 
@@ -584,7 +585,7 @@ def first_pass_mask(
         last_fit = fit
 
         previous = np.maximum(fit["background"], 1.0)
-        sigma = np.sqrt(np.maximum(g * previous, 1.0))
+        sigma = np.sqrt(poisson_variance_floor(previous, g))
         raw = (y - previous) / sigma
 
         if sw is not None:
@@ -688,7 +689,7 @@ def _fit_local_pseudovoigt(
 
     xx = x[use]
     yy = y[use]
-    sigma = np.sqrt(np.maximum(g * np.maximum(background[use], 1.0), 1.0))
+    sigma = np.sqrt(poisson_variance_floor(background[use], g))
 
     edge = np.abs(xx - center) > 0.7 * half
     intercept = float(np.median(yy[edge])) if np.any(edge) else float(np.median(yy))
@@ -780,7 +781,7 @@ def detect_and_fit_peaks(
         smooth = net
         sg_gain = 1.0
 
-    sigma_pt = np.sqrt(np.maximum(g * np.maximum(first_background, 1.0), 1.0))
+    sigma_pt = np.sqrt(poisson_variance_floor(first_background, g))
     sigma_sm = float(np.median(sigma_pt) * sg_gain)
     prom_thresh = cfg.candidate_prominence_sigma * sigma_sm
 
@@ -950,7 +951,7 @@ def make_pass2_mask(
     excluded from that mask.
     """
     dx = float(np.median(np.diff(x)))
-    sigma_pt = np.sqrt(np.maximum(g * np.maximum(first_background, 1.0), 1.0))
+    sigma_pt = np.sqrt(poisson_variance_floor(first_background, g))
     tau = 0.25 * float(np.median(sigma_pt))
 
     mask = np.array(first_mask, dtype=bool, copy=True)
@@ -1160,7 +1161,7 @@ def calibrate_snip_tail_bias(
 
     true_bg = np.full(n_points, float(level), dtype=np.float64)
     mean_profile = true_bg + synth_peaks
-    sigma = np.sqrt(np.maximum(g * mean_profile, 1.0))
+    sigma = np.sqrt(poisson_variance_floor(mean_profile, g))
 
     offsets: list[float] = []
     for _ in range(n_trials):
@@ -1336,7 +1337,7 @@ def compute_background(
         runs_ok = math.isfinite(row["z_runs"]) and abs(row["z_runs"]) < cfg.q2_runs_z_limit
         poly_flatness_passed = bool(rho_ok and runs_ok)
 
-        sigma_poly = np.sqrt(np.maximum(g * np.maximum(poly_fit["background"], 1.0), 1.0))
+        sigma_poly = np.sqrt(poisson_variance_floor(poly_fit["background"], g))
         lo = float(np.min(y_arr) - 3.0 * np.median(sigma_poly))
         hi = float(np.max(y_arr))
         poly_range_limits = (lo, hi)
@@ -1433,7 +1434,7 @@ def compute_background(
         primary_bg = snip_bg
         primary_var = snip_var
         dof = max(n_mask - 1, 1)
-        sigma_active = np.sqrt(np.maximum(g * np.maximum(primary_bg[mask_fixed], 1.0), 1.0))
+        sigma_active = np.sqrt(poisson_variance_floor(primary_bg[mask_fixed], g))
         residuals_active = (y_arr[mask_fixed] - primary_bg[mask_fixed]) / sigma_active
         chi2_active = float(residuals_active @ residuals_active)
 
@@ -1490,7 +1491,7 @@ def compute_background(
     alternative_corrs: list[CorrelationDiagnostics] = []
     candidate_residuals: list[np.ndarray] = []
     candidate_residuals.append((y_arr[mask_fixed] - snip_bg[mask_fixed]) / np.sqrt(
-        np.maximum(g * np.maximum(snip_bg[mask_fixed], 1.0), 1.0)
+        poisson_variance_floor(snip_bg[mask_fixed], g)
     ))
     for candidate_fit in fits.values():
         candidate_residuals.append(np.asarray(candidate_fit["residuals"], dtype=np.float64))

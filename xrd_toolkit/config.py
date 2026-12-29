@@ -8,7 +8,15 @@ from enum import Enum
 import threading
 from typing import Any, Mapping, Optional, Tuple
 
+from .constants import DEFAULT_KALPHA2_INTENSITY_RATIO
+
 SCHEMA_VERSION: str = "1.1.0"
+
+# Canonical statistical defaults shared by the library configs and the CLI
+# project layer so both entry points produce identical analyses.
+DEFAULT_SNIP_BIAS_TRIALS: int = 40
+DEFAULT_N_SIM: int = 500
+DEFAULT_FALSE_ALARM_RATE: float = 0.01
 
 
 class GateHalt(Exception):
@@ -226,7 +234,7 @@ class BackgroundConfig(SubConfig):
     snip_smooth_window: int = 21
     snip_smooth_order: int = 3
     snip_filter_order: int = 2
-    snip_bias_trials: int = 40
+    snip_bias_trials: int = DEFAULT_SNIP_BIAS_TRIALS
     snip_seed: int = 1729
     snip_min_M: int = 3
     snip_max_M_fraction: float = 0.25
@@ -323,7 +331,7 @@ class RadiationConfig(SubConfig):
     kalpha2_mode: str = "auto"  # auto | strip | off | explicit_doublet
     lambda_kalpha1: Optional[float] = None
     lambda_kalpha2: Optional[float] = None
-    kalpha2_ratio: float = 0.5
+    kalpha2_ratio: float = DEFAULT_KALPHA2_INTENSITY_RATIO
     uniform_step_rtol: float = 0.05
     min_shift_steps: float = 2.0
 
@@ -360,8 +368,8 @@ class DetectionConfig(SubConfig):
     snr_threshold: Optional[float] = None
     prominence_snr_threshold: float = 0.0
     prominence_window_deg: float = 2.5
-    false_alarm_rate: float = 0.01
-    n_sim: int = 500
+    false_alarm_rate: float = DEFAULT_FALSE_ALARM_RATE
+    n_sim: int = DEFAULT_N_SIM
     seed: int = 42
     k_min: float = 2.0
     k_max: float = 15.0
