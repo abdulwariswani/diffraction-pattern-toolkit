@@ -112,3 +112,37 @@ def test_compare_skips_k_sigma_when_unvalidated_and_warns_mixed_calibration(tmp_
     assert "Mixed calibration status" in output
     assert "RAW_DIFF_ONLY" in output
     assert "k·σ test skipped" in output
+
+
+def test_cli_inspect_and_batch_include_miniflex_ras_and_asc(tmp_path: Path, capsys, monkeypatch) -> None:
+    import xrd_toolkit.cli as cli_mod
+    from tests.test_ingestion import TestRigakuMiniFlexIngestion
+
+    scan_dir = tmp_path / "scans"
+    scan_dir.mkdir()
+    ras_path = scan_dir / "sample_a.ras"
+    asc_path = scan_dir / "sample_b.asc"
+    ras_path.write_bytes(TestRigakuMiniFlexIngestion._build_miniflex_ras_bytes())
+    asc_path.write_text(TestRigakuMiniFlexIngestion._build_miniflex_asc_text(), encoding="utf-8")
+
+    assert main(["inspect", str(ras_path)]) == 0
+    out_ras = capsys.readouterr().out
+    assert "N_pts=21" in out_ras and "units=counts" in out_ras
+
+    assert main(["inspect", str(asc_path)]) == 0
+    out_asc = capsys.readouterr().out
+    assert "N_pts=21" in out_asc and "units=counts" in out_asc
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    (proj_dir / "config.json").write_text('{"schema_version":"2","instrument":{"tube":"cu","lambda_kalpha1_A":1.54056,"lambda_kalpha2_A":1.54439,"default_wavelength_A":1.54056}}', encoding="utf-8")
+    (proj_dir / "calibration.json").write_text('{"schema_version":"1","calibrated":false,"caglioti_model":"NONE","wavelength_angstrom":1.54056,"matched_peaks":[]}', encoding="utf-8")
+
+    seen: list[str] = []
+    def _fake_run_analyze(scan: Path, out: Path, **kwargs) -> int:
+        seen.append(scan.name)
+        return 0
+
+    monkeypatch.setattr(cli_mod, "_run_analyze", _fake_run_analyze)
+    assert main(["batch", str(scan_dir), "--project", str(proj_dir), "--out", str(tmp_path / "batch_out")]) == 0
+    assert seen == ["sample_a.ras", "sample_b.asc"]

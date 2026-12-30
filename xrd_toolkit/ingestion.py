@@ -23,11 +23,11 @@ from .config import (
 )
 
 SUPPORTED_TEXT_EXTENSIONS: frozenset[str] = frozenset(
-    {".txt", ".asc", ".csv", ".xy", ".dat"}
+    {".txt", ".asc", ".csv", ".xy", ".dat", ".ras"}
 )
 
 KNOWN_BINARY_EXTENSIONS: frozenset[str] = frozenset(
-    {".raw", ".brml", ".xrdml", ".ras", ".udf", ".bin", ".h5", ".hdf5", ".npz", ".npy"}
+    {".raw", ".brml", ".xrdml", ".rasx", ".udf", ".bin", ".h5", ".hdf5", ".npz", ".npy"}
 )
 
 # Safe neutral defaults when neither header nor user config supplies metadata (Section A.4).
@@ -465,16 +465,16 @@ def _check_text_file(
                 f"(byte offset {exc.start}): {exc.reason}"
             ) from exc
 
-    # Auto mode: prefer UTF-8 (with optional BOM), then CP1252 for legacy exports (° ± Å µ).
+    # Auto mode: prefer UTF-8 (with optional BOM), then CP1252, then CP932 (Shift-JIS Rigaku headers).
     last_exc: Optional[UnicodeDecodeError] = None
-    for candidate_encoding in ("utf-8-sig", "cp1252"):
+    for candidate_encoding in ("utf-8-sig", "cp1252", "cp932"):
         try:
             return file_bytes.decode(candidate_encoding), candidate_encoding
         except UnicodeDecodeError as exc:
             last_exc = exc
     assert last_exc is not None
     raise ValueError(
-        f"File '{file_path}' could not be decoded as UTF-8 or CP1252 text "
+        f"File '{file_path}' could not be decoded as UTF-8, CP1252, or CP932 text "
         f"(byte offset {last_exc.start}): {last_exc.reason}. "
         "Supply encoding explicitly if the file uses another text encoding."
     ) from last_exc
@@ -1024,6 +1024,504 @@ def evaluate_ingestion_gates(
     return summary
 
 
+_RAS_KV_RE = re.compile(r'^\*([A-Za-z0-9_-]+)\s+"(.*)"\s*$')
+_RAS_KV_UNQUOTED_RE = re.compile(r"^\*([A-Za-z0-9_-]+)\s+(.+?)\s*$")
+_ASC_KV_RE = re.compile(r"^\*([A-Za-z0-9_-]+)\s*=\s*(.*?)\s*$")
+
+_ATOMIC_NUMBER_TO_ELEMENT: dict[int, str] = {
+    24: "Cr",
+    26: "Fe",
+    27: "Co",
+    29: "Cu",
+    42: "Mo",
+}
+
+
+def _is_rigaku_ras_lines(lines: Sequence[str]) -> bool:
+    for raw_line in lines:
+        if raw_line.strip().upper() in {
+            "*RAS_DATA_START",
+            "*RAS_HEADER_START",
+            "*RAS_INT_START",
+        }:
+            return True
+    return False
+
+
+def _is_rigaku_asc_grid_lines(lines: Sequence[str]) -> bool:
+    has_begin = False
+    has_start = False
+    has_step = False
+    has_count = False
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.upper() == "*BEGIN":
+            has_begin = True
+            continue
+        m = _ASC_KV_RE.match(stripped)
+        if m:
+            key = m.group(1).upper()
+            if key == "START":
+                has_start = True
+            elif key == "STEP":
+                has_step = True
+            elif key == "COUNT":
+                has_count = True
+    return has_begin and has_start and has_step and has_count
+
+
+def _parse_rigaku_ras_lines(
+    lines: Sequence[str],
+    file_path: Path,
+    decimal_separator: str,
+    min_points: int,
+) -> tuple[np.ndarray, np.ndarray, tuple[str, ...], dict[str, Any], str]:
+    int_starts = [
+        idx + 1
+        for idx, line in enumerate(lines)
+        if line.strip().upper() == "*RAS_INT_START"
+    ]
+    if not int_starts:
+        raise ValueError(
+            f"Rigaku RAS file '{file_path}' contains no *RAS_INT_START data block."
+        )
+    if len(int_starts) > 1:
+        raise ValueError(
+            f"Multi-scan Rigaku RAS file '{file_path}' contains {len(int_starts)} "
+            "*RAS_INT_START blocks; split the file into single-scan files."
+        )
+
+    header_lines: list[str] = []
+    ras_kv: dict[str, str] = {}
+    x_list: list[float] = []
+    y_list: list[float] = []
+    data_line_nums: list[int] = []
+    in_data = False
+    after_data = False
+
+    for line_num, raw_line in enumerate(lines, 1):
+        stripped = raw_line.strip()
+        upper = stripped.upper()
+        if upper == "*RAS_INT_START":
+            header_lines.append(raw_line)
+            in_data = True
+            continue
+        if upper == "*RAS_INT_END":
+            in_data = False
+            after_data = True
+            header_lines.append(raw_line)
+            continue
+        if not in_data:
+            if after_data and stripped and not stripped.startswith("*"):
+                raise ValueError(
+                    f"Line {line_num}: unexpected non-marker content '{stripped}' after *RAS_INT_END."
+                )
+            header_lines.append(raw_line)
+            if not after_data and stripped.startswith("*"):
+                m = _RAS_KV_RE.match(stripped) or _RAS_KV_UNQUOTED_RE.match(stripped)
+                if m:
+                    ras_kv[m.group(1).upper()] = m.group(2)
+            continue
+
+        if not stripped:
+            continue
+        if stripped.startswith("*"):
+            raise ValueError(
+                f"Line {line_num}: unexpected marker '{stripped}' inside *RAS_INT_START block."
+            )
+
+        parts = stripped.split()
+        if len(parts) not in (2, 3):
+            raise ValueError(
+                f"Line {line_num}: expected 2 or 3 whitespace-delimited fields in RAS data, "
+                f"got {len(parts)}: '{stripped}'"
+            )
+        try:
+            x_val = _parse_float_token(parts[0], decimal_separator)
+        except ValueError as exc:
+            raise ValueError(
+                f"Line {line_num}, column 1: non-numeric 2θ value '{parts[0]}'"
+            ) from exc
+        try:
+            y_val = _parse_float_token(parts[1], decimal_separator)
+        except ValueError as exc:
+            raise ValueError(
+                f"Line {line_num}, column 2: non-numeric intensity value '{parts[1]}'"
+            ) from exc
+
+        if not math.isfinite(x_val):
+            raise ValueError(f"Line {line_num}, column 1: NaN or infinite 2θ value.")
+        if not math.isfinite(y_val):
+            raise ValueError(f"Line {line_num}, column 2: NaN or infinite intensity value.")
+        if y_val < 0:
+            raise ValueError(
+                f"Line {line_num}, column 2: negative intensity value ({y_val})."
+            )
+
+        if len(parts) == 3:
+            try:
+                att_val = _parse_float_token(parts[2], decimal_separator)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Line {line_num}, column 3: non-numeric attenuator value '{parts[2]}'"
+                ) from exc
+            if not math.isfinite(att_val) or not math.isclose(att_val, 1.0, rel_tol=0.0, abs_tol=1e-9):
+                raise ValueError(
+                    f"Line {line_num}, column 3: non-unit attenuator factor ({att_val}) "
+                    "in Rigaku RAS is not supported without attenuator-variance calibration."
+                )
+
+        x_list.append(x_val)
+        y_list.append(y_val)
+        data_line_nums.append(line_num)
+
+    if len(x_list) < min_points:
+        raise ValueError(
+            f"Strict QC failed for '{file_path}': expected at least {min_points} "
+            f"finite data rows, found {len(x_list)}."
+        )
+
+    expected_count_raw = ras_kv.get("MEAS_DATA_COUNT")
+    if expected_count_raw is not None:
+        try:
+            expected_count_f = float(expected_count_raw)
+            expected_count = int(round(expected_count_f))
+            if not math.isfinite(expected_count_f) or abs(expected_count_f - expected_count) > 1e-6:
+                expected_count = -1
+        except ValueError:
+            expected_count = -1
+        if expected_count > 0 and len(x_list) != expected_count:
+            raise ValueError(
+                f"Rigaku RAS '{file_path}' point count mismatch: header *MEAS_DATA_COUNT="
+                f"{expected_count}, parsed {len(x_list)} rows."
+            )
+
+    x_arr = np.array(x_list, dtype=np.float64)
+    diffs = np.diff(x_arr)
+    if np.any(diffs <= 0):
+        bad_idx = int(np.where(diffs <= 0)[0][0])
+        kind = "duplicate" if x_arr[bad_idx + 1] == x_arr[bad_idx] else "non-increasing"
+        raise ValueError(
+            f"Line {data_line_nums[bad_idx + 1]}, column 1: {kind} 2θ value "
+            f"(line {data_line_nums[bad_idx]}: x={x_arr[bad_idx]}, "
+            f"line {data_line_nums[bad_idx + 1]}: next={x_arr[bad_idx + 1]})."
+        )
+
+    header_meta: dict[str, Any] = {}
+    if ras_kv.get("FILE_TYPE", "").strip().upper() == "RAS_RAW":
+        header_meta["scan_processing_status"] = "raw"
+
+    sample_val = ras_kv.get("FILE_SAMPLE", "").strip()
+    if sample_val:
+        header_meta["sample_name"] = sample_val
+
+    target_name = ras_kv.get("HW_XG_TARGET_NAME", "").strip()
+    if target_name:
+        header_meta["radiation"] = target_name
+    elif "HW_XG_TARGET_ATOMIC_NUMBER" in ras_kv:
+        try:
+            z_num = int(round(float(ras_kv["HW_XG_TARGET_ATOMIC_NUMBER"])))
+            if z_num in _ATOMIC_NUMBER_TO_ELEMENT:
+                header_meta["radiation"] = _ATOMIC_NUMBER_TO_ELEMENT[z_num]
+        except ValueError:
+            pass
+
+    for ras_key, meta_key in (
+        ("HW_XG_WAVE_LENGTH_ALPHA1", "k_alpha1_angstrom"),
+        ("HW_XG_WAVE_LENGTH_ALPHA2", "k_alpha2_angstrom"),
+        ("HW_XG_WAVE_LENGTH_BETA", "kbeta_wavelength_angstrom"),
+        ("MEAS_COND_XG_VOLTAGE", "tube_voltage_kv"),
+        ("MEAS_COND_XG_CURRENT", "tube_current_ma"),
+        ("MEAS_SCAN_STEP", "step_size_deg"),
+    ):
+        if ras_key in ras_kv and ras_kv[ras_key].strip():
+            try:
+                header_meta[meta_key] = _parse_numeric_metadata(meta_key, ras_kv[ras_key])
+            except ValueError:
+                pass
+    if "k_alpha1_angstrom" in header_meta:
+        header_meta["wavelength_angstrom"] = header_meta["k_alpha1_angstrom"]
+
+    unit_y = ras_kv.get("MEAS_SCAN_UNIT_Y", "").strip()
+    if unit_y:
+        header_meta["intensity_units"] = _normalize_intensity_units(unit_y)
+
+    if "MEAS_SCAN_SPEED" in ras_kv:
+        try:
+            speed = float(ras_kv["MEAS_SCAN_SPEED"])
+            speed_unit = ras_kv.get("MEAS_SCAN_SPEED_UNIT", "").strip().lower().rstrip(".")
+            step_val = header_meta.get("step_size_deg")
+            if speed > 0.0:
+                if speed_unit in {"deg/min", "deg./min"} and step_val:
+                    header_meta["time_per_step_s"] = float(step_val) / (speed / 60.0)
+                elif speed_unit in {"deg/s", "deg/sec", "deg./sec"} and step_val:
+                    header_meta["time_per_step_s"] = float(step_val) / speed
+                elif speed_unit in {"sec/step", "sec./step", "s/step"}:
+                    header_meta["time_per_step_s"] = speed
+        except ValueError:
+            pass
+
+    axis_names = {
+        k.split("-", 1)[1]: v.strip().upper()
+        for k, v in ras_kv.items()
+        if k.startswith("MEAS_COND_AXIS_NAME-")
+    }
+    for idx_key, name_upper in axis_names.items():
+        pos_val = ras_kv.get(f"MEAS_COND_AXIS_POSITION-{idx_key}", "").strip()
+        if not pos_val or pos_val == "-":
+            continue
+        if name_upper == "DS" and "divergence_slit_deg" not in header_meta:
+            try:
+                header_meta["divergence_slit_deg"] = _parse_numeric_metadata(
+                    "divergence_slit_deg", pos_val
+                )
+            except ValueError:
+                pass
+        elif name_upper == "RS" and "receiving_slit_mm" not in header_meta:
+            try:
+                header_meta["receiving_slit_mm"] = _parse_numeric_metadata(
+                    "receiving_slit_mm", pos_val
+                )
+            except ValueError:
+                pass
+
+    return x_arr, np.array(y_list, dtype=np.float64), tuple(header_lines), header_meta, "whitespace"
+
+
+def _parse_rigaku_asc_grid_lines(
+    lines: Sequence[str],
+    file_path: Path,
+    decimal_separator: str,
+    min_points: int,
+) -> tuple[np.ndarray, np.ndarray, tuple[str, ...], dict[str, Any], str]:
+    begin_count = sum(1 for ln in lines if ln.strip().upper() == "*BEGIN")
+    if begin_count != 1:
+        raise ValueError(
+            f"Multi-group Rigaku ASC file '{file_path}' contains {begin_count} "
+            "*BEGIN blocks; split the file into single-scan files."
+        )
+
+    header_lines: list[str] = []
+    asc_kv: dict[str, str] = {}
+    slit_names: dict[str, str] = {}
+    slit_specs: dict[str, str] = {}
+    y_list: list[float] = []
+    in_data = False
+    after_end = False
+    saw_comma = False
+
+    for line_num, raw_line in enumerate(lines, 1):
+        stripped = raw_line.strip()
+        upper = stripped.upper()
+        if not in_data:
+            if after_end and stripped and not stripped.startswith("*"):
+                raise ValueError(
+                    f"Line {line_num}: unexpected content '{stripped}' after *END."
+                )
+            header_lines.append(raw_line)
+            if after_end or not stripped:
+                continue
+            m = _ASC_KV_RE.match(stripped)
+            if m:
+                key = m.group(1).upper()
+                val = m.group(2).strip()
+                if key == "SLIT_NAME" and "," in val:
+                    idx_s, name_s = (p.strip() for p in val.split(",", 1))
+                    slit_names[idx_s] = name_s.upper()
+                elif key == "SLIT_SPEC" and "," in val:
+                    parts_s = [p.strip() for p in val.split(",")]
+                    if len(parts_s) >= 2:
+                        slit_specs[parts_s[0]] = parts_s[1]
+                else:
+                    asc_kv[key] = val
+                if key == "COUNT":
+                    in_data = True
+            continue
+
+        if not stripped:
+            continue
+        if upper in {"*END", "*EOF"}:
+            in_data = False
+            after_end = True
+            header_lines.append(raw_line)
+            continue
+        if stripped.startswith("*"):
+            raise ValueError(
+                f"Line {line_num}: unexpected marker '{stripped}' inside Rigaku ASC data block."
+            )
+
+        if "," in stripped and decimal_separator != ",":
+            saw_comma = True
+            tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
+        else:
+            tokens = stripped.split()
+
+        for col_idx, tok in enumerate(tokens, 1):
+            try:
+                y_val = _parse_float_token(tok, decimal_separator)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Line {line_num}, token {col_idx}: non-numeric intensity value '{tok}'"
+                ) from exc
+            if not math.isfinite(y_val):
+                raise ValueError(
+                    f"Line {line_num}, token {col_idx}: NaN or infinite intensity value ({tok!r})."
+                )
+            if y_val < 0:
+                raise ValueError(
+                    f"Line {line_num}, token {col_idx}: negative intensity value ({y_val})."
+                )
+            y_list.append(y_val)
+
+    group_count_raw = asc_kv.get("GROUP_COUNT")
+    if group_count_raw is not None:
+        try:
+            if int(round(float(group_count_raw))) != 1:
+                raise ValueError(
+                    f"Multi-group Rigaku ASC file '{file_path}' has *GROUP_COUNT={group_count_raw}; "
+                    "only single-group files are supported."
+                )
+        except ValueError as exc:
+            if "Multi-group" in str(exc):
+                raise
+
+    try:
+        start_deg = float(asc_kv["START"])
+        step_deg = float(asc_kv["STEP"])
+        count_f = float(asc_kv["COUNT"])
+        count_n = int(round(count_f))
+    except (KeyError, ValueError) as exc:
+        raise ValueError(
+            f"Rigaku ASC file '{file_path}' is missing valid *START/*STEP/*COUNT metadata."
+        ) from exc
+
+    if (
+        not math.isfinite(start_deg)
+        or not math.isfinite(step_deg)
+        or step_deg <= 0.0
+        or not math.isfinite(count_f)
+        or abs(count_f - count_n) > 1e-6
+        or count_n < 1
+    ):
+        raise ValueError(
+            f"Rigaku ASC file '{file_path}' has invalid grid (*START={start_deg}, *STEP={step_deg}, *COUNT={count_f})."
+        )
+    if len(y_list) != count_n:
+        raise ValueError(
+            f"Rigaku ASC '{file_path}' point count mismatch: header *COUNT={count_n}, "
+            f"parsed {len(y_list)} intensity values."
+        )
+    if len(y_list) < min_points:
+        raise ValueError(
+            f"Strict QC failed for '{file_path}': expected at least {min_points} "
+            f"finite data points, found {len(y_list)}."
+        )
+
+    x_arr = start_deg + np.arange(count_n, dtype=np.float64) * step_deg
+    if "STOP" in asc_kv:
+        try:
+            stop_deg = float(asc_kv["STOP"])
+            if abs(float(x_arr[-1]) - stop_deg) > max(1e-4, 0.5 * step_deg):
+                raise ValueError(
+                    f"Rigaku ASC '{file_path}' *STOP={stop_deg} disagrees with "
+                    f"*START + (*COUNT - 1)*STEP = {float(x_arr[-1])}."
+                )
+        except ValueError as exc:
+            if "disagrees" in str(exc):
+                raise
+
+    header_meta: dict[str, Any] = {"step_size_deg": step_deg}
+    type_val = asc_kv.get("TYPE", "").strip().lower()
+    if type_val == "raw":
+        header_meta["scan_processing_status"] = "raw"
+    elif type_val in {"smoothed", "rebinned"}:
+        header_meta["scan_processing_status"] = type_val
+
+    sample_val = asc_kv.get("SAMPLE", "").strip()
+    if sample_val:
+        header_meta["sample_name"] = sample_val
+
+    if "GONIO" in asc_kv and "," in asc_kv["GONIO"]:
+        try:
+            radius_str = asc_kv["GONIO"].rsplit(",", 1)[1].strip()
+            header_meta["goniometer_radius_mm"] = _parse_numeric_metadata(
+                "goniometer_radius_mm", radius_str
+            )
+        except ValueError:
+            pass
+
+    if "TARGET" in asc_kv:
+        t_raw = asc_kv["TARGET"].strip()
+        try:
+            z_num = int(round(float(t_raw)))
+            if z_num in _ATOMIC_NUMBER_TO_ELEMENT:
+                header_meta["radiation"] = _ATOMIC_NUMBER_TO_ELEMENT[z_num]
+        except ValueError:
+            if t_raw:
+                header_meta["radiation"] = t_raw
+
+    for asc_key, meta_key in (
+        ("WAVE_LENGTH1", "k_alpha1_angstrom"),
+        ("WAVE_LENGTH2", "k_alpha2_angstrom"),
+        ("KV", "tube_voltage_kv"),
+        ("MA", "tube_current_ma"),
+    ):
+        if asc_key in asc_kv and asc_kv[asc_key].strip():
+            try:
+                header_meta[meta_key] = _parse_numeric_metadata(meta_key, asc_kv[asc_key])
+            except ValueError:
+                pass
+    if "k_alpha1_angstrom" in header_meta:
+        header_meta["wavelength_angstrom"] = header_meta["k_alpha1_angstrom"]
+
+    y_unit = asc_kv.get("YUNIT", "").strip()
+    if y_unit:
+        header_meta["intensity_units"] = _normalize_intensity_units(y_unit)
+
+    if "SPEED" in asc_kv:
+        try:
+            speed = float(asc_kv["SPEED"])
+            speed_dim = asc_kv.get("SPEED_DIM", "").strip().lower().replace(".", "")
+            if speed > 0.0:
+                if speed_dim in {"sec/step", "s/step"}:
+                    header_meta["time_per_step_s"] = speed
+                elif speed_dim == "deg/min":
+                    header_meta["time_per_step_s"] = step_deg / (speed / 60.0)
+                elif speed_dim in {"deg/sec", "deg/s"}:
+                    header_meta["time_per_step_s"] = step_deg / speed
+        except ValueError:
+            pass
+
+    for idx_s, name_upper in slit_names.items():
+        spec_val = slit_specs.get(idx_s, "").strip()
+        if not spec_val:
+            continue
+        if name_upper == "DS" and "divergence_slit_deg" not in header_meta:
+            try:
+                header_meta["divergence_slit_deg"] = _parse_numeric_metadata(
+                    "divergence_slit_deg", spec_val
+                )
+            except ValueError:
+                pass
+        elif name_upper == "RS" and "receiving_slit_mm" not in header_meta:
+            try:
+                header_meta["receiving_slit_mm"] = _parse_numeric_metadata(
+                    "receiving_slit_mm", spec_val
+                )
+            except ValueError:
+                pass
+
+    return (
+        x_arr,
+        np.array(y_list, dtype=np.float64),
+        tuple(header_lines),
+        header_meta,
+        "," if saw_comma else "whitespace",
+    )
+
+
 def ingest_scan(
     path: Union[str, Path],
     *,
@@ -1093,134 +1591,169 @@ def ingest_scan(
     if not lines:
         raise ValueError(f"File '{file_path}' is empty.")
 
-    if eff_delim is not None:
-        active_delim = _normalize_delimiter_override(eff_delim)
-    else:
-        active_delim = _detect_delimiter(
-            lines,
-            header_rows=eff_header_rows,
-            x_col=eff_x_col,
-            y_col=eff_y_col,
-            comment_prefixes=comment_prefixes,
-            decimal_separator=eff_decimal,
+    use_rigaku_ras = (
+        eff_delim is None
+        and eff_header_rows is None
+        and eff_x_col == 0
+        and eff_y_col == 1
+        and _is_rigaku_ras_lines(lines)
+    )
+    use_rigaku_asc = (
+        not use_rigaku_ras
+        and eff_delim is None
+        and eff_header_rows is None
+        and eff_x_col == 0
+        and eff_y_col == 1
+        and _is_rigaku_asc_grid_lines(lines)
+    )
+
+    if use_rigaku_ras:
+        active_decimal = eff_decimal if eff_decimal is not None else "."
+        x_arr, y_arr, header_lines_tup, header_metadata, active_delim = _parse_rigaku_ras_lines(
+            lines, file_path, active_decimal, eff_min_points
         )
-
-    if eff_decimal is not None:
-        active_decimal = eff_decimal
-    else:
-        active_decimal = _detect_decimal_separator(
-            lines,
-            delimiter=active_delim,
-            header_rows=eff_header_rows,
-            x_col=eff_x_col,
-            y_col=eff_y_col,
-            comment_prefixes=comment_prefixes,
+        header_lines = list(header_lines_tup)
+        effective_header_count = len(header_lines)
+    elif use_rigaku_asc:
+        active_decimal = eff_decimal if eff_decimal is not None else "."
+        x_arr, y_arr, header_lines_tup, header_metadata, active_delim = _parse_rigaku_asc_grid_lines(
+            lines, file_path, active_decimal, eff_min_points
         )
+        header_lines = list(header_lines_tup)
+        effective_header_count = len(header_lines)
+    else:
+        if eff_delim is not None:
+            active_delim = _normalize_delimiter_override(eff_delim)
+        else:
+            active_delim = _detect_delimiter(
+                lines,
+                header_rows=eff_header_rows,
+                x_col=eff_x_col,
+                y_col=eff_y_col,
+                comment_prefixes=comment_prefixes,
+                decimal_separator=eff_decimal,
+            )
 
-    header_lines: list[str] = []
-    x_list: list[float] = []
-    y_list: list[float] = []
-    data_line_nums: list[int] = []
-    in_data = eff_header_rows is not None
-    effective_header_count = eff_header_rows if eff_header_rows is not None else 0
+        if eff_decimal is not None:
+            active_decimal = eff_decimal
+        else:
+            active_decimal = _detect_decimal_separator(
+                lines,
+                delimiter=active_delim,
+                header_rows=eff_header_rows,
+                x_col=eff_x_col,
+                y_col=eff_y_col,
+                comment_prefixes=comment_prefixes,
+            )
 
-    for line_num, raw_line in enumerate(lines, 1):
-        if eff_header_rows is not None and line_num <= eff_header_rows:
-            header_lines.append(raw_line)
-            continue
+        header_lines = []
+        x_list: list[float] = []
+        y_list: list[float] = []
+        data_line_nums: list[int] = []
+        in_data = eff_header_rows is not None
+        effective_header_count = eff_header_rows if eff_header_rows is not None else 0
 
-        stripped = raw_line.strip()
-        if not stripped:
-            if not in_data:
+        for line_num, raw_line in enumerate(lines, 1):
+            if eff_header_rows is not None and line_num <= eff_header_rows:
                 header_lines.append(raw_line)
-                effective_header_count = line_num
-            continue
-
-        if _is_comment_line(stripped, comment_prefixes, active_delim):
-            if not in_data:
-                header_lines.append(raw_line)
-                effective_header_count = line_num
-            continue
-
-        parts = _split_line(raw_line, active_delim)
-
-        if not in_data:
-            if _line_is_numeric_pair(
-                raw_line, active_delim, eff_x_col, eff_y_col, active_decimal
-            ):
-                in_data = True
-                effective_header_count = line_num - 1
-            else:
-                header_lines.append(raw_line)
-                effective_header_count = line_num
                 continue
 
-        required_cols = max(eff_x_col, eff_y_col) + 1
-        if len(parts) < required_cols:
+            stripped = raw_line.strip()
+            if not stripped:
+                if not in_data:
+                    header_lines.append(raw_line)
+                    effective_header_count = line_num
+                continue
+
+            if _is_comment_line(stripped, comment_prefixes, active_delim):
+                if not in_data:
+                    header_lines.append(raw_line)
+                    effective_header_count = line_num
+                continue
+
+            parts = _split_line(raw_line, active_delim)
+
+            if not in_data:
+                if _line_is_numeric_pair(
+                    raw_line, active_delim, eff_x_col, eff_y_col, active_decimal
+                ):
+                    in_data = True
+                    effective_header_count = line_num - 1
+                else:
+                    header_lines.append(raw_line)
+                    effective_header_count = line_num
+                    continue
+
+            required_cols = max(eff_x_col, eff_y_col) + 1
+            if len(parts) < required_cols:
+                raise ValueError(
+                    f"Line {line_num}, column {required_cols}: expected at least "
+                    f"{required_cols} fields delimited by {active_delim!r}, "
+                    f"got {len(parts)}: '{stripped}'"
+                )
+
+            try:
+                x_val = _parse_float_token(parts[eff_x_col], active_decimal)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Line {line_num}, column {eff_x_col + 1}: non-numeric 2θ value "
+                    f"'{parts[eff_x_col]}' in line '{stripped}'"
+                ) from exc
+
+            try:
+                y_val = _parse_float_token(parts[eff_y_col], active_decimal)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Line {line_num}, column {eff_y_col + 1}: non-numeric intensity value "
+                    f"'{parts[eff_y_col]}' in line '{stripped}'"
+                ) from exc
+
+            if not math.isfinite(x_val):
+                raise ValueError(
+                    f"Line {line_num}, column {eff_x_col + 1}: NaN or infinite 2θ value "
+                    f"({parts[eff_x_col]!r})."
+                )
+            if not math.isfinite(y_val):
+                raise ValueError(
+                    f"Line {line_num}, column {eff_y_col + 1}: NaN or infinite intensity value "
+                    f"({parts[eff_y_col]!r})."
+                )
+            if y_val < 0:
+                raise ValueError(
+                    f"Line {line_num}, column {eff_y_col + 1}: negative intensity value "
+                    f"({y_val})."
+                )
+
+            x_list.append(x_val)
+            y_list.append(y_val)
+            data_line_nums.append(line_num)
+
+        # Strict QC: minimum finite row count.
+        if len(x_list) < eff_min_points:
             raise ValueError(
-                f"Line {line_num}, column {required_cols}: expected at least "
-                f"{required_cols} fields delimited by {active_delim!r}, "
-                f"got {len(parts)}: '{stripped}'"
+                f"Strict QC failed for '{file_path}': expected at least {eff_min_points} "
+                f"finite data rows, found {len(x_list)}."
             )
 
-        try:
-            x_val = _parse_float_token(parts[eff_x_col], active_decimal)
-        except ValueError as exc:
+        # Strict QC: strictly increasing 2θ axis (no reversals or duplicate angles).
+        x_arr = np.array(x_list, dtype=np.float64)
+        diffs = np.diff(x_arr)
+        if np.any(diffs <= 0):
+            bad_idx = int(np.where(diffs <= 0)[0][0])
+            line_a = data_line_nums[bad_idx]
+            line_b = data_line_nums[bad_idx + 1]
+            kind = "duplicate" if x_arr[bad_idx + 1] == x_arr[bad_idx] else "non-increasing"
             raise ValueError(
-                f"Line {line_num}, column {eff_x_col + 1}: non-numeric 2θ value "
-                f"'{parts[eff_x_col]}' in line '{stripped}'"
-            ) from exc
-
-        try:
-            y_val = _parse_float_token(parts[eff_y_col], active_decimal)
-        except ValueError as exc:
-            raise ValueError(
-                f"Line {line_num}, column {eff_y_col + 1}: non-numeric intensity value "
-                f"'{parts[eff_y_col]}' in line '{stripped}'"
-            ) from exc
-
-        if not math.isfinite(x_val):
-            raise ValueError(
-                f"Line {line_num}, column {eff_x_col + 1}: NaN or infinite 2θ value "
-                f"({parts[eff_x_col]!r})."
-            )
-        if not math.isfinite(y_val):
-            raise ValueError(
-                f"Line {line_num}, column {eff_y_col + 1}: NaN or infinite intensity value "
-                f"({parts[eff_y_col]!r})."
-            )
-        if y_val < 0:
-            raise ValueError(
-                f"Line {line_num}, column {eff_y_col + 1}: negative intensity value "
-                f"({y_val})."
+                f"Line {line_b}, column {eff_x_col + 1}: {kind} 2θ value "
+                f"(line {line_a}: x={x_arr[bad_idx]}, line {line_b}: next={x_arr[bad_idx + 1]})."
             )
 
-        x_list.append(x_val)
-        y_list.append(y_val)
-        data_line_nums.append(line_num)
+        y_arr = np.array(y_list, dtype=np.float64)
 
-    # Strict QC: minimum finite row count.
-    if len(x_list) < eff_min_points:
-        raise ValueError(
-            f"Strict QC failed for '{file_path}': expected at least {eff_min_points} "
-            f"finite data rows, found {len(x_list)}."
-        )
-
-    # Strict QC: strictly increasing 2θ axis (no reversals or duplicate angles).
-    x_arr = np.array(x_list, dtype=np.float64)
-    diffs = np.diff(x_arr)
-    if np.any(diffs <= 0):
-        bad_idx = int(np.where(diffs <= 0)[0][0])
-        line_a = data_line_nums[bad_idx]
-        line_b = data_line_nums[bad_idx + 1]
-        kind = "duplicate" if x_arr[bad_idx + 1] == x_arr[bad_idx] else "non-increasing"
-        raise ValueError(
-            f"Line {line_b}, column {eff_x_col + 1}: {kind} 2θ value "
-            f"(line {line_a}: x={x_arr[bad_idx]}, line {line_b}: next={x_arr[bad_idx + 1]})."
-        )
+        # Step 4 (resolved before summary stats so σ_bg respects confirmed units):
+        header_metadata = extract_header_metadata(header_lines)
 
     # Step 4 (resolved before summary stats so σ_bg respects confirmed units):
-    header_metadata = extract_header_metadata(header_lines)
     resolved_metadata, provenance = resolve_metadata_and_safe_defaults(
         header_metadata, metadata_config=metadata_config
     )
@@ -1237,7 +1770,6 @@ def ingest_scan(
     )
 
     # Step 2 (continued): summary statistics and formal S1-G1..S1-G3 gates.
-    y_arr = np.array(y_list, dtype=np.float64)
     active_registry = registry if registry is not None else GateRegistry()
     qc_summary = evaluate_ingestion_gates(
         x_arr,
