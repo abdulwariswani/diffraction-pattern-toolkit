@@ -492,3 +492,265 @@ class TestStage1HardeningFixes:
         prep = apply_optional_roi_and_unit_conversion(scan, target_intensity_units="cps")
         assert prep.unit_conversion_applied is False
         assert "skipped" in prep.unit_conversion_note
+
+
+class TestRigakuMiniFlexIngestion:
+    @staticmethod
+    def _build_miniflex_ras_bytes(*, multi_block: bool = False, attenuator: float = 1.0) -> bytes:
+        xs = np.round(np.arange(20.0, 20.40 + 1e-9, 0.02), 4)
+        ys = np.arange(90, 90 + len(xs), dtype=float)
+        header = [
+            "*RAS_DATA_START",
+            "*RAS_HEADER_START",
+            '*DISP_UNIT_Y "cps"',
+            '*FILE_SAMPLE "Si Standard"',
+            '*FILE_TYPE "RAS_RAW"',
+            '*HW_COUNTER_NAME-3 "モノクロメータ|Detector monochromator"',
+            '*HW_GONIOMETER_NAME "MiniFlex 300/600|MiniFlex 300/600"',
+            '*HW_XG_TARGET_ATOMIC_NUMBER "29.0000000000"',
+            '*HW_XG_TARGET_NAME "Cu"',
+            '*HW_XG_WAVE_LENGTH_ALPHA1 "1.540593"',
+            '*HW_XG_WAVE_LENGTH_ALPHA2 "1.544414"',
+            '*HW_XG_WAVE_LENGTH_BETA "1.392250"',
+            '*MEAS_COND_AXIS_NAME-3 "DS"',
+            '*MEAS_COND_AXIS_NAME-6 "RS"',
+            '*MEAS_COND_AXIS_POSITION-3 "1.250deg"',
+            '*MEAS_COND_AXIS_POSITION-6 "0.3mm"',
+            '*MEAS_COND_XG_CURRENT "10.0000000000"',
+            '*MEAS_COND_XG_VOLTAGE "30.0000000000"',
+            f'*MEAS_DATA_COUNT "{len(xs):.10f}"',
+            '*MEAS_SCAN_SPEED "2.0000"',
+            '*MEAS_SCAN_SPEED_UNIT "deg/min"',
+            '*MEAS_SCAN_START "20.0000000000"',
+            '*MEAS_SCAN_STEP "0.0200000000"',
+            '*MEAS_SCAN_STOP "20.4000000000"',
+            '*MEAS_SCAN_UNIT_X "deg"',
+            '*MEAS_SCAN_UNIT_Y "counts"',
+            '*MEAS_SCAN_AXIS_X "Theta/2-Theta"',
+            '*MEAS_SCAN_AXIS_X_INTERNAL "TwoThetaTheta"',
+            "*RAS_HEADER_END",
+        ]
+        block = ["*RAS_INT_START"] + [
+            f"{x:.4f} {y:.4f} {attenuator:.4f}" for x, y in zip(xs, ys)
+        ] + ["*RAS_INT_END"]
+        lines = header + block
+        if multi_block:
+            lines.extend(["*RAS_HEADER_START", "*RAS_HEADER_END", *block])
+        lines.append("*RAS_DATA_END")
+        return "\r\n".join(lines).encode("cp932") + b"\r\n"
+
+    @staticmethod
+    def _build_miniflex_asc_text(*, group_count: int = 1, multi_begin: bool = False) -> str:
+        xs = np.round(np.arange(20.0, 20.40 + 1e-9, 0.02), 4)
+        ys = np.arange(90, 90 + len(xs), dtype=int)  # 21 pts -> 5 rows of 4 + 1 trailing row of 1
+        rows = [
+            ", ".join(str(v) for v in ys[i : i + 4])
+            for i in range(0, len(ys), 4)
+        ]
+        header = [
+            "*TYPE\t\t=  Raw",
+            "*CLASS\t\t=  ASCII CLASS",
+            "*SAMPLE\t\t=  Si Standard",
+            "*FNAME\t\t=  SI_Standard_Theta_2-Theta.asc",
+            f"*GROUP_COUNT\t=  {group_count}",
+            "*GONIO\t\t=  MiniFlex 300/600, 150",
+            "*SLIT_NAME\t=  1, DS",
+            "*SLIT_NAME\t=  3, RS",
+            "*TARGET\t\t=  29",
+            "*WAVE_LENGTH1\t=  1.54059",
+            "*WAVE_LENGTH2\t=  1.54441",
+            "*XUNIT\t\t=  deg.",
+            "*YUNIT\t\t=  counts",
+            "*BEGIN",
+            "*GROUP\t\t=  0",
+            "*START\t\t=  20",
+            "*STOP\t\t=  20.4",
+            "*STEP\t\t=  0.02",
+            "*SPEED\t\t=  0.6",
+            "*SPEED_DIM\t=  sec./step",
+            "*SLIT_SPEC\t=  1, 1.250deg, 1.25, 0.000000",
+            "*SLIT_SPEC\t=  3, 0.3mm, 0.3, 0.000000",
+            "*KV\t\t=  30",
+            "*MA\t\t=  10",
+            f"*COUNT\t\t=  {len(ys)}",
+        ]
+        lines = header + rows + ["*END"]
+        if multi_begin:
+            lines.extend(["*BEGIN", "*GROUP\t\t=  1", "*COUNT\t\t=  1", "100", "*END"])
+        lines.append("*EOF")
+        return "\n".join(lines) + "\n"
+
+    def test_ingests_miniflex_ras_cp932_metadata_and_gates(self, tmp_path: Path) -> None:
+        ras_path = tmp_path / "miniflex.ras"
+        ras_path.write_bytes(self._build_miniflex_ras_bytes())
+        spec = ExpectedScanSpec(x_min_exp=20.0, x_max_exp=20.40, delta_exp=0.02, tolerance=1e-4)
+        reg = GateRegistry(verbose=False)
+
+        scan = ingest_scan(ras_path, expected_scan_spec=spec, registry=reg)
+
+        assert scan.detected_encoding == "cp932"
+        assert scan.raw_x.shape == (21,)
+        assert scan.raw_y.shape == (21,)
+        assert scan.raw_x[0] == pytest.approx(20.0)
+        assert scan.raw_x[-1] == pytest.approx(20.4)
+        assert scan.raw_y[0] == pytest.approx(90.0)
+        assert scan.raw_y[-1] == pytest.approx(110.0)
+        assert scan.metadata["scan_processing_status"] == "raw"
+        assert scan.provenance["scan_processing_status"].provenance == Provenance.PARSED_HEADER
+        assert scan.metadata["radiation"] == "Cu"
+        assert scan.metadata["k_alpha1_angstrom"] == pytest.approx(1.540593)
+        assert scan.metadata["k_alpha2_angstrom"] == pytest.approx(1.544414)
+        assert scan.metadata["kbeta_wavelength_angstrom"] == pytest.approx(1.392250)
+        assert scan.metadata["wavelength_angstrom"] == pytest.approx(1.540593)
+        assert scan.metadata["intensity_units"] == "counts"  # must not pick *DISP_UNIT_Y "cps"
+        assert scan.metadata["time_per_step_s"] == pytest.approx(0.6)
+        assert scan.metadata["step_size_deg"] == pytest.approx(0.02)
+        assert scan.metadata["divergence_slit_deg"] == pytest.approx(1.25)
+        assert scan.metadata["receiving_slit_mm"] == pytest.approx(0.3)
+        assert scan.metadata["tube_voltage_kv"] == pytest.approx(30.0)
+        assert scan.metadata["tube_current_ma"] == pytest.approx(10.0)
+        assert [r.id for r in reg.records] == ["S1-G1", "S1-G2", "S1-G3"]
+        assert reg.all_passed is True
+        verify_raw_integrity(scan)
+
+    def test_ingests_miniflex_asc_intensity_grid_with_short_last_row(self, tmp_path: Path) -> None:
+        asc_path = tmp_path / "SI_Standard_Theta_2-Theta.asc"
+        asc_path.write_text(self._build_miniflex_asc_text(), encoding="utf-8")
+        spec = ExpectedScanSpec(x_min_exp=20.0, x_max_exp=20.40, delta_exp=0.02, tolerance=1e-4)
+        reg = GateRegistry(verbose=False)
+
+        scan = ingest_scan(asc_path, expected_scan_spec=spec, registry=reg)
+
+        assert scan.raw_x.shape == (21,)
+        assert scan.raw_y.shape == (21,)
+        assert scan.raw_x[0] == pytest.approx(20.0)
+        assert scan.raw_x[-1] == pytest.approx(20.4)
+        assert scan.raw_y[0] == pytest.approx(90.0)
+        assert scan.raw_y[-1] == pytest.approx(110.0)
+        assert scan.metadata["scan_processing_status"] == "raw"
+        assert scan.metadata["radiation"] == "Cu"
+        assert scan.metadata["goniometer_radius_mm"] == pytest.approx(150.0)
+        assert scan.metadata["k_alpha1_angstrom"] == pytest.approx(1.54059)
+        assert scan.metadata["k_alpha2_angstrom"] == pytest.approx(1.54441)
+        assert scan.metadata["intensity_units"] == "counts"
+        assert scan.metadata["time_per_step_s"] == pytest.approx(0.6)
+        assert scan.metadata["divergence_slit_deg"] == pytest.approx(1.25)
+        assert scan.metadata["receiving_slit_mm"] == pytest.approx(0.3)
+        assert reg.all_passed is True
+        verify_raw_integrity(scan)
+
+    def test_content_sniffing_handles_ras_markers_under_txt_or_asc_extension(self, tmp_path: Path) -> None:
+        txt_ras = tmp_path / "renamed_ras.txt"
+        txt_ras.write_bytes(self._build_miniflex_ras_bytes())
+        scan = ingest_scan(txt_ras, registry=GateRegistry(verbose=False))
+        assert scan.raw_x.shape == (21,)
+        assert scan.metadata["intensity_units"] == "counts"
+
+    def test_rejects_binary_ras_rasx_nonunit_attenuator_and_multiscan_files(self, tmp_path: Path) -> None:
+        bin_ras = tmp_path / "binary.ras"
+        bin_ras.write_bytes(b"\x00\x01\x02\x03BINARY_RAS")
+        with pytest.raises(ValueError, match="null bytes"):
+            ingest_scan(bin_ras, registry=GateRegistry(verbose=False))
+
+        rasx = tmp_path / "smartlab.rasx"
+        rasx.write_bytes(b"PK\x03\x04ZIPDATA")
+        with pytest.raises(ValueError, match="binary"):
+            ingest_scan(rasx, registry=GateRegistry(verbose=False))
+
+        att_ras = tmp_path / "attenuated.ras"
+        att_ras.write_bytes(self._build_miniflex_ras_bytes(attenuator=10.0))
+        with pytest.raises(ValueError, match="attenuator"):
+            ingest_scan(att_ras, registry=GateRegistry(verbose=False))
+
+        multi_ras = tmp_path / "multi.ras"
+        multi_ras.write_bytes(self._build_miniflex_ras_bytes(multi_block=True))
+        with pytest.raises(ValueError, match="Multi-scan"):
+            ingest_scan(multi_ras, registry=GateRegistry(verbose=False))
+
+        multi_asc_group = tmp_path / "multi_group.asc"
+        multi_asc_group.write_text(self._build_miniflex_asc_text(group_count=2), encoding="utf-8")
+        with pytest.raises(ValueError, match="Multi-group"):
+            ingest_scan(multi_asc_group, registry=GateRegistry(verbose=False))
+
+        multi_asc_begin = tmp_path / "multi_begin.asc"
+        multi_asc_begin.write_text(self._build_miniflex_asc_text(multi_begin=True), encoding="utf-8")
+        with pytest.raises(ValueError, match="Multi-group"):
+            ingest_scan(multi_asc_begin, registry=GateRegistry(verbose=False))
+
+    @pytest.mark.parametrize("bad_axis", ["Omega", "Phi", "Chi"])
+    def test_rejects_non_powder_scan_axes_in_ras_and_asc(
+        self, tmp_path: Path, bad_axis: str
+    ) -> None:
+        ras_text = self._build_miniflex_ras_bytes().decode("cp932")
+        ras_bad = (
+            ras_text
+            .replace('*MEAS_SCAN_AXIS_X "Theta/2-Theta"', f'*MEAS_SCAN_AXIS_X "{bad_axis}"')
+            .replace('*MEAS_SCAN_AXIS_X_INTERNAL "TwoThetaTheta"', f'*MEAS_SCAN_AXIS_X_INTERNAL "{bad_axis}"')
+        ).encode("cp932")
+        p_ras = tmp_path / f"bad_{bad_axis.lower()}.ras"
+        p_ras.write_bytes(ras_bad)
+        with pytest.raises(ValueError, match="scan axis"):
+            ingest_scan(p_ras, registry=GateRegistry(verbose=False))
+
+        asc_text = self._build_miniflex_asc_text().replace(
+            "*BEGIN", f"*SCAN_AXIS\t=  {bad_axis}\n*BEGIN"
+        )
+        p_asc = tmp_path / f"bad_{bad_axis.lower()}.asc"
+        p_asc.write_text(asc_text, encoding="utf-8")
+        with pytest.raises(ValueError, match="scan axis"):
+            ingest_scan(p_asc, registry=GateRegistry(verbose=False))
+
+    def test_warns_on_unrecognized_rigaku_scan_axis(self, tmp_path: Path) -> None:
+        ras_text = self._build_miniflex_ras_bytes().decode("cp932")
+        ras_unk = (
+            ras_text
+            .replace('*MEAS_SCAN_AXIS_X "Theta/2-Theta"', '*MEAS_SCAN_AXIS_X "2Theta/Omega"')
+            .replace('*MEAS_SCAN_AXIS_X_INTERNAL "TwoThetaTheta"', '*MEAS_SCAN_AXIS_X_INTERNAL "TwoThetaOmega"')
+        ).encode("cp932")
+        p_ras = tmp_path / "gixrd.ras"
+        p_ras.write_bytes(ras_unk)
+        with pytest.warns(UserWarning, match="Unrecognized Rigaku scan axis"):
+            scan = ingest_scan(p_ras, registry=GateRegistry(verbose=False))
+        assert scan.raw_x.shape == (21,)
+
+    def test_delimiter_or_header_rows_never_bypasses_rigaku_reader(self, tmp_path: Path) -> None:
+        att_ras = tmp_path / "att_override.ras"
+        att_ras.write_bytes(self._build_miniflex_ras_bytes(attenuator=10.0))
+        with pytest.raises(ValueError, match="attenuator"):
+            ingest_scan(att_ras, delimiter=" ", header_rows=20, registry=GateRegistry(verbose=False))
+
+        ok_ras = tmp_path / "ok_override.ras"
+        ok_ras.write_bytes(self._build_miniflex_ras_bytes())
+        scan_ras = ingest_scan(ok_ras, delimiter=" ", header_rows=5, registry=GateRegistry(verbose=False))
+        assert scan_ras.metadata["radiation"] == "Cu"
+        assert scan_ras.metadata["intensity_units"] == "counts"
+
+        ok_asc = tmp_path / "ok_override.asc"
+        ok_asc.write_text(self._build_miniflex_asc_text(), encoding="utf-8")
+        scan_asc = ingest_scan(ok_asc, delimiter=",", header_rows=5, registry=GateRegistry(verbose=False))
+        assert scan_asc.raw_x.shape == (21,)
+
+    def test_rejects_truncated_ras_without_ras_int_end_and_truncated_asc_without_end(
+        self, tmp_path: Path
+    ) -> None:
+        ras_lines = [
+            ln
+            for ln in self._build_miniflex_ras_bytes().decode("cp932").splitlines()
+            if not ln.startswith("*MEAS_DATA_COUNT")
+            and ln.strip().upper() not in {"*RAS_INT_END", "*RAS_DATA_END"}
+        ]
+        # Cut off the trailing lines as well
+        trunc_ras = tmp_path / "trunc.ras"
+        trunc_ras.write_bytes(("\r\n".join(ras_lines[:-5]) + "\r\n").encode("cp932"))
+        with pytest.raises(ValueError, match=r"missing \*RAS_INT_END"):
+            ingest_scan(trunc_ras, registry=GateRegistry(verbose=False))
+
+        asc_lines = [
+            ln
+            for ln in self._build_miniflex_asc_text().splitlines()
+            if ln.strip().upper() not in {"*END", "*EOF"}
+        ]
+        trunc_asc = tmp_path / "trunc.asc"
+        trunc_asc.write_text("\n".join(asc_lines) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=r"missing \*END"):
+            ingest_scan(trunc_asc, registry=GateRegistry(verbose=False))
