@@ -526,6 +526,8 @@ class TestRigakuMiniFlexIngestion:
             '*MEAS_SCAN_STOP "20.4000000000"',
             '*MEAS_SCAN_UNIT_X "deg"',
             '*MEAS_SCAN_UNIT_Y "counts"',
+            '*MEAS_SCAN_AXIS_X "Theta/2-Theta"',
+            '*MEAS_SCAN_AXIS_X_INTERNAL "TwoThetaTheta"',
             "*RAS_HEADER_END",
         ]
         block = ["*RAS_INT_START"] + [
@@ -674,3 +676,81 @@ class TestRigakuMiniFlexIngestion:
         multi_asc_begin.write_text(self._build_miniflex_asc_text(multi_begin=True), encoding="utf-8")
         with pytest.raises(ValueError, match="Multi-group"):
             ingest_scan(multi_asc_begin, registry=GateRegistry(verbose=False))
+
+    @pytest.mark.parametrize("bad_axis", ["Omega", "Phi", "Chi"])
+    def test_rejects_non_powder_scan_axes_in_ras_and_asc(
+        self, tmp_path: Path, bad_axis: str
+    ) -> None:
+        ras_text = self._build_miniflex_ras_bytes().decode("cp932")
+        ras_bad = (
+            ras_text
+            .replace('*MEAS_SCAN_AXIS_X "Theta/2-Theta"', f'*MEAS_SCAN_AXIS_X "{bad_axis}"')
+            .replace('*MEAS_SCAN_AXIS_X_INTERNAL "TwoThetaTheta"', f'*MEAS_SCAN_AXIS_X_INTERNAL "{bad_axis}"')
+        ).encode("cp932")
+        p_ras = tmp_path / f"bad_{bad_axis.lower()}.ras"
+        p_ras.write_bytes(ras_bad)
+        with pytest.raises(ValueError, match="scan axis"):
+            ingest_scan(p_ras, registry=GateRegistry(verbose=False))
+
+        asc_text = self._build_miniflex_asc_text().replace(
+            "*BEGIN", f"*SCAN_AXIS\t=  {bad_axis}\n*BEGIN"
+        )
+        p_asc = tmp_path / f"bad_{bad_axis.lower()}.asc"
+        p_asc.write_text(asc_text, encoding="utf-8")
+        with pytest.raises(ValueError, match="scan axis"):
+            ingest_scan(p_asc, registry=GateRegistry(verbose=False))
+
+    def test_warns_on_unrecognized_rigaku_scan_axis(self, tmp_path: Path) -> None:
+        ras_text = self._build_miniflex_ras_bytes().decode("cp932")
+        ras_unk = (
+            ras_text
+            .replace('*MEAS_SCAN_AXIS_X "Theta/2-Theta"', '*MEAS_SCAN_AXIS_X "2Theta/Omega"')
+            .replace('*MEAS_SCAN_AXIS_X_INTERNAL "TwoThetaTheta"', '*MEAS_SCAN_AXIS_X_INTERNAL "TwoThetaOmega"')
+        ).encode("cp932")
+        p_ras = tmp_path / "gixrd.ras"
+        p_ras.write_bytes(ras_unk)
+        with pytest.warns(UserWarning, match="Unrecognized Rigaku scan axis"):
+            scan = ingest_scan(p_ras, registry=GateRegistry(verbose=False))
+        assert scan.raw_x.shape == (21,)
+
+    def test_delimiter_or_header_rows_never_bypasses_rigaku_reader(self, tmp_path: Path) -> None:
+        att_ras = tmp_path / "att_override.ras"
+        att_ras.write_bytes(self._build_miniflex_ras_bytes(attenuator=10.0))
+        with pytest.raises(ValueError, match="attenuator"):
+            ingest_scan(att_ras, delimiter=" ", header_rows=20, registry=GateRegistry(verbose=False))
+
+        ok_ras = tmp_path / "ok_override.ras"
+        ok_ras.write_bytes(self._build_miniflex_ras_bytes())
+        scan_ras = ingest_scan(ok_ras, delimiter=" ", header_rows=5, registry=GateRegistry(verbose=False))
+        assert scan_ras.metadata["radiation"] == "Cu"
+        assert scan_ras.metadata["intensity_units"] == "counts"
+
+        ok_asc = tmp_path / "ok_override.asc"
+        ok_asc.write_text(self._build_miniflex_asc_text(), encoding="utf-8")
+        scan_asc = ingest_scan(ok_asc, delimiter=",", header_rows=5, registry=GateRegistry(verbose=False))
+        assert scan_asc.raw_x.shape == (21,)
+
+    def test_rejects_truncated_ras_without_ras_int_end_and_truncated_asc_without_end(
+        self, tmp_path: Path
+    ) -> None:
+        ras_lines = [
+            ln
+            for ln in self._build_miniflex_ras_bytes().decode("cp932").splitlines()
+            if not ln.startswith("*MEAS_DATA_COUNT")
+            and ln.strip().upper() not in {"*RAS_INT_END", "*RAS_DATA_END"}
+        ]
+        # Cut off the trailing lines as well
+        trunc_ras = tmp_path / "trunc.ras"
+        trunc_ras.write_bytes(("\r\n".join(ras_lines[:-5]) + "\r\n").encode("cp932"))
+        with pytest.raises(ValueError, match=r"missing \*RAS_INT_END"):
+            ingest_scan(trunc_ras, registry=GateRegistry(verbose=False))
+
+        asc_lines = [
+            ln
+            for ln in self._build_miniflex_asc_text().splitlines()
+            if ln.strip().upper() not in {"*END", "*EOF"}
+        ]
+        trunc_asc = tmp_path / "trunc.asc"
+        trunc_asc.write_text("\n".join(asc_lines) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=r"missing \*END"):
+            ingest_scan(trunc_asc, registry=GateRegistry(verbose=False))

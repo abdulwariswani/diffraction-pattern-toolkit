@@ -8,6 +8,7 @@ import hashlib
 import math
 from pathlib import Path
 import re
+import warnings
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 
@@ -1048,6 +1049,43 @@ def _is_rigaku_ras_lines(lines: Sequence[str]) -> bool:
     return False
 
 
+_RECOGNIZED_POWDER_SCAN_AXES: frozenset[str] = frozenset(
+    {"theta2theta", "2thetatheta", "twothetatheta", "2theta", "twotheta"}
+)
+_REJECTED_NON_POWDER_SCAN_AXES: frozenset[str] = frozenset({"omega", "phi", "chi"})
+
+
+def _normalize_scan_axis(axis_text: str) -> str:
+    text = axis_text.strip().lower()
+    text = (
+        text.replace("θ", "theta")
+        .replace("ω", "omega")
+        .replace("φ", "phi")
+        .replace("χ", "chi")
+    )
+    return re.sub(r"[\s_\-./]+", "", text)
+
+
+def _validate_rigaku_scan_axes(axes: Sequence[str], file_path: Path) -> None:
+    for axis_raw in axes:
+        raw = axis_raw.strip()
+        if not raw:
+            continue
+        norm = _normalize_scan_axis(raw)
+        if norm in _REJECTED_NON_POWDER_SCAN_AXES:
+            raise ValueError(
+                f"Unsupported Rigaku scan axis {raw!r} in '{file_path}': "
+                "expected a powder 2θ scan axis (Theta/2-Theta, 2Theta/Theta, or 2Theta)."
+            )
+        if norm not in _RECOGNIZED_POWDER_SCAN_AXES:
+            warnings.warn(
+                f"Unrecognized Rigaku scan axis {raw!r} in '{file_path}'; "
+                "assuming powder 2θ scan.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+
 def _is_rigaku_asc_grid_lines(lines: Sequence[str]) -> bool:
     has_begin = False
     has_start = False
@@ -1100,6 +1138,7 @@ def _parse_rigaku_ras_lines(
     data_line_nums: list[int] = []
     in_data = False
     after_data = False
+    saw_int_end = False
 
     for line_num, raw_line in enumerate(lines, 1):
         stripped = raw_line.strip()
@@ -1109,8 +1148,13 @@ def _parse_rigaku_ras_lines(
             in_data = True
             continue
         if upper == "*RAS_INT_END":
+            if not in_data:
+                raise ValueError(
+                    f"Line {line_num}: unexpected *RAS_INT_END outside *RAS_INT_START block."
+                )
             in_data = False
             after_data = True
+            saw_int_end = True
             header_lines.append(raw_line)
             continue
         if not in_data:
@@ -1176,6 +1220,19 @@ def _parse_rigaku_ras_lines(
         x_list.append(x_val)
         y_list.append(y_val)
         data_line_nums.append(line_num)
+
+    if not saw_int_end:
+        raise ValueError(
+            f"Truncated Rigaku RAS file '{file_path}': missing *RAS_INT_END marker."
+        )
+
+    _validate_rigaku_scan_axes(
+        [
+            ras_kv.get("MEAS_SCAN_AXIS_X", ""),
+            ras_kv.get("MEAS_SCAN_AXIS_X_INTERNAL", ""),
+        ],
+        file_path,
+    )
 
     if len(x_list) < min_points:
         raise ValueError(
@@ -1310,6 +1367,7 @@ def _parse_rigaku_asc_grid_lines(
     y_list: list[float] = []
     in_data = False
     after_end = False
+    saw_end = False
     saw_comma = False
 
     for line_num, raw_line in enumerate(lines, 1):
@@ -1342,7 +1400,17 @@ def _parse_rigaku_asc_grid_lines(
 
         if not stripped:
             continue
-        if upper in {"*END", "*EOF"}:
+        if upper == "*END":
+            in_data = False
+            after_end = True
+            saw_end = True
+            header_lines.append(raw_line)
+            continue
+        if upper == "*EOF":
+            if not saw_end:
+                raise ValueError(
+                    f"Truncated Rigaku ASC file '{file_path}': encountered *EOF before *END."
+                )
             in_data = False
             after_end = True
             header_lines.append(raw_line)
@@ -1374,6 +1442,18 @@ def _parse_rigaku_asc_grid_lines(
                     f"Line {line_num}, token {col_idx}: negative intensity value ({y_val})."
                 )
             y_list.append(y_val)
+
+    if not saw_end:
+        raise ValueError(
+            f"Truncated Rigaku ASC file '{file_path}': missing *END marker."
+        )
+
+    _validate_rigaku_scan_axes(
+        [asc_kv["SCAN_AXIS"]]
+        if "SCAN_AXIS" in asc_kv
+        else ([asc_kv["SCAN_MODE"]] if "SCAN_MODE" in asc_kv else []),
+        file_path,
+    )
 
     group_count_raw = asc_kv.get("GROUP_COUNT")
     if group_count_raw is not None:
@@ -1591,21 +1671,8 @@ def ingest_scan(
     if not lines:
         raise ValueError(f"File '{file_path}' is empty.")
 
-    use_rigaku_ras = (
-        eff_delim is None
-        and eff_header_rows is None
-        and eff_x_col == 0
-        and eff_y_col == 1
-        and _is_rigaku_ras_lines(lines)
-    )
-    use_rigaku_asc = (
-        not use_rigaku_ras
-        and eff_delim is None
-        and eff_header_rows is None
-        and eff_x_col == 0
-        and eff_y_col == 1
-        and _is_rigaku_asc_grid_lines(lines)
-    )
+    use_rigaku_ras = _is_rigaku_ras_lines(lines)
+    use_rigaku_asc = (not use_rigaku_ras) and _is_rigaku_asc_grid_lines(lines)
 
     if use_rigaku_ras:
         active_decimal = eff_decimal if eff_decimal is not None else "."
