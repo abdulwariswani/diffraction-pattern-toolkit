@@ -32,6 +32,7 @@ DEFAULT_KALPHA2_INTENSITY_RATIO: float = 0.5
 _RADIATION_TUBE_RE = re.compile(
     r"(copper|cobalt|molybdenum|chromium|iron|silver|cu|co|mo|cr|fe|ag)(?=$|[^a-z]|k)"
 )
+_K_BETA_RE = re.compile(r"k\s*[-_]?\s*(?:beta|β|b)(?![a-z])")
 _RADIATION_NAME_TO_SYMBOL: dict[str, str] = {
     "copper": "cu",
     "cobalt": "co",
@@ -43,10 +44,12 @@ _RADIATION_NAME_TO_SYMBOL: dict[str, str] = {
 
 
 def radiation_matches_tube(radiation: Any, tube: str) -> bool:
-    """Return True when header ``radiation`` is unset/unknown or matches ``tube``."""
+    """Return whether the radiation label permits K-alpha defaults for the tube."""
     text = str(radiation or "").strip().lower()
     if text in {"", "unknown", "none"}:
         return True
+    if _K_BETA_RE.search(text):
+        return False
     match = _RADIATION_TUBE_RE.match(text)
     if match is None:
         return False

@@ -473,3 +473,55 @@ def test_single_default_tube_none_opts_out_of_both_stripping_and_geometry(tmp_pa
     assert res.geometry_result.d_computed is False
     assert res.geometry_result.wavelength_angstrom is None
     assert res.registry.get("Q6_GEOMETRY").criterion == "explicit or parsed wavelength"
+
+
+@pytest.mark.parametrize(
+    ("header", "explicit_wavelength", "wavelength_source"),
+    [
+        ("# Radiation: Cu Kβ", None, "none"),
+        ("# Radiation: CuKb", None, "none"),
+        ("# K-alpha2: 1.79285", None, "assumed_cu_default"),
+        ("# Wavelength: 1.540593", None, "parsed"),
+        (None, 1.540593, "explicit"),
+    ],
+)
+def test_auto_stripping_skips_when_scan_does_not_support_default_doublet(
+    tmp_path: Path, header: str | None, explicit_wavelength: float | None, wavelength_source: str
+) -> None:
+    scan = _write_synthetic_xy(tmp_path / "scan.xy", header_lines=[header] if header else None)
+    cfg = ToolkitConfig(
+        geometry=GeometryConfig(wavelength_angstrom=explicit_wavelength),
+        detection=DetectionConfig(snr_threshold=4.5),
+        verbose_gates=False,
+    )
+
+    res = run_pipeline(scan, config=cfg)
+
+    assert res.geometry_result.wavelength_source == wavelength_source
+    assert res.geometry_result.d_computed is (wavelength_source != "none")
+    assert not res.strip_result.applied
+    assert res.strip_result.warnings == ("KALPHA2_STATUS_UNKNOWN",)
+
+
+def test_headerless_standard_wavelength_is_used_only_for_standard(tmp_path: Path) -> None:
+    standard = _write_synthetic_xy(tmp_path / "standard.xy")
+    sample = _write_synthetic_xy(tmp_path / "sample.xy", kalpha2_ratio=0.5)
+    cfg = ToolkitConfig(
+        calibration=CalibrationConfig(
+            standard_path=str(standard),
+            standard_spec=StandardSpec(
+                name="Co standard",
+                reference_two_theta_deg=(35.0, 52.0),
+                wavelength_angstrom=1.78897,
+            ),
+        ),
+        detection=DetectionConfig(snr_threshold=4.5),
+        verbose_gates=False,
+    )
+
+    res = run_pipeline(sample, config=cfg)
+
+    assert res.calibration_result.calibrated
+    assert res.standard_registry.get("Q3_KALPHA2").status == "NOT_APPLICABLE"
+    assert "KALPHA2_ASSUMED_CU_DOUBLET" in res.strip_result.warnings
+    assert res.geometry_result.wavelength_source == "assumed_cu_default"

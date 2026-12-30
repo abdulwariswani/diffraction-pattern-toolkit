@@ -171,3 +171,12 @@ def test_auto_mode_never_strips_non_cu_radiation_with_cu_ratio(label: str) -> No
     )
     assert result.applied is False
     assert result.warnings == ("KALPHA2_STATUS_UNKNOWN",)
+
+
+def test_auto_mode_does_not_infer_doublet_from_lone_legacy_kalpha2_wavelength() -> None:
+    x, net, var = _arrays()
+    result = strip_kalpha2(
+        x, net, var, config=RadiationConfig(), metadata={"lambda_kalpha2": 1.79285}
+    )
+    assert result.warnings == ("KALPHA2_STATUS_UNKNOWN",)
+    np.testing.assert_array_equal(result.I1, net)

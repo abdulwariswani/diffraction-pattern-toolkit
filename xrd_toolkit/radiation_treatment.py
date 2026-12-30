@@ -132,6 +132,7 @@ def strip_kalpha2(
     registry: Optional[GateRegistry] = None,
     default_tube: Any = _UNSET_TUBE,
     primary_wavelength: Optional[float] = None,
+    wavelength_source: Optional[str] = None,
 ) -> StripResult:
     """Strip K-alpha-2 recursively in ascending 2θ order.
  
@@ -140,6 +141,9 @@ def strip_kalpha2(
     remain unchanged and are marked invalid. Variance propagation follows the
     blueprint and omits covariance between neighboring stripped points.
     Raises ValueError if the scan step is too coarse for the recursion.
+
+    ``wavelength_source`` is the source returned by the geometry resolver.
+    A primary wavelength supplied without a source is treated as explicit.
     """
     x, net, var = (np.array(a, dtype=float, copy=True) for a in (x, net, var))
     _validate_inputs(x, net, var)
@@ -204,6 +208,9 @@ def strip_kalpha2(
     ):
         raise ValueError("primary_wavelength must be finite and > 0 when provided.")
 
+    if wavelength_source is None:
+        wavelength_source = "none" if primary_wavelength is None else "explicit"
+
     skip_reason: Optional[str] = None
     mode_used = "rachinger_4pt"
     assumed_doublet_warning: Optional[str] = None
@@ -213,27 +220,23 @@ def strip_kalpha2(
         if explicit_absence:
             skip_reason, mode_used = "KALPHA2_ABSENT_OR_ALREADY_STRIPPED", "auto_skipped"
         elif not explicit_presence and wavelength_ratio is None:
-            has_single_wavelength = (
-                meta.get("wavelength_angstrom") is not None
-                or meta.get("k_alpha1_angstrom") is not None
-                or meta.get("lambda_kalpha1") is not None
-            )
-            if eff_default_tube is not None:
-                tube_lam1, tube_lam2, _ = TUBE_WAVELENGTHS_ANGSTROM[eff_default_tube]
-                is_default_compatible = (
-                    primary_wavelength is None
-                    or abs(float(primary_wavelength) - float(tube_lam1)) < 0.001
+            has_wavelength_metadata = any(
+                meta.get(key) is not None
+                for key in (
+                    "wavelength_angstrom",
+                    "k_alpha1_angstrom",
+                    "k_alpha2_angstrom",
+                    "lambda_kalpha1",
+                    "lambda_kalpha2",
                 )
-            else:
-                tube_lam1 = tube_lam2 = 0.0
-                is_default_compatible = False
-
+            )
             if (
                 eff_default_tube is not None
-                and not has_single_wavelength
-                and is_default_compatible
+                and not has_wavelength_metadata
+                and wavelength_source in {"none", f"assumed_{eff_default_tube}_default"}
                 and radiation_matches_tube(meta.get("radiation"), eff_default_tube)
             ):
+                tube_lam1, tube_lam2, _ = TUBE_WAVELENGTHS_ANGSTROM[eff_default_tube]
                 wavelength_ratio = float(tube_lam2) / float(tube_lam1)
                 if r is None:
                     ratio = wavelength_ratio

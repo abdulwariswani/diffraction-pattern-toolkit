@@ -70,10 +70,15 @@ def _build_standard_config(base_cfg: ToolkitConfig) -> ToolkitConfig:
     processing overrides, expected scan specs, or ROI bounds are never forced
     onto the calibration standard scan.
     """
+    spec = base_cfg.calibration.standard_spec
+    geometry = base_cfg.geometry
+    if spec is not None and spec.wavelength_angstrom is not None:
+        geometry = replace(geometry, wavelength_angstrom=float(spec.wavelength_angstrom))
     return replace(
         base_cfg,
         ingestion=IngestionConfig(),
         metadata=MetadataConfig(),
+        geometry=geometry,
         preprocessing=replace(base_cfg.preprocessing, sample_roi_deg=None),
     )
 
@@ -114,9 +119,8 @@ def _run_stages_1_to_3c(
         registry=registry,
     )
 
-    # Resolve the primary wavelength once so Stage 3 K-alpha-2 stripping can verify
-    # that the assumed default tube is compatible with it.
-    primary_wavelength, _ = resolve_wavelength_angstrom(
+    # Stage 3 can infer a doublet only when the primary wavelength was not supplied.
+    primary_wavelength, wavelength_source = resolve_wavelength_angstrom(
         eff_cfg,
         scan_data.metadata,
         default_tube=eff_cfg.default_tube,
@@ -131,6 +135,7 @@ def _run_stages_1_to_3c(
         registry=registry,
         default_tube=eff_cfg.default_tube,
         primary_wavelength=primary_wavelength,
+        wavelength_source=wavelength_source,
     )
 
     detection_result = detect_peaks(

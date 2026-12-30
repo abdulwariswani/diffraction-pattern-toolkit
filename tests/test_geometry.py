@@ -268,3 +268,11 @@ def test_q6_gate_criterion_states_assumed_cu_when_default_used() -> None:
     assert res.wavelength_source == "assumed_cu_default"
     assert reg.records[-1].id == "Q6_GEOMETRY"
     assert reg.records[-1].criterion == "assumed Cu default wavelength"
+
+
+@pytest.mark.parametrize("radiation", ["Cu", "Copper", "Cu Kα"])
+def test_cu_labels_still_allow_wavelength_fallback(radiation: str) -> None:
+    assert resolve_wavelength_angstrom(ToolkitConfig(), {"radiation": radiation}) == (
+        pytest.approx(1.540593),
+        "assumed_cu_default",
+    )
