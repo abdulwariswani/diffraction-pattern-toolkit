@@ -40,7 +40,9 @@ def _mock_fit_result():
 def test_missing_wavelength_skips_d_spacing_and_uncalibrated_is_none() -> None:
     fit_res = _mock_fit_result()
     reg = GateRegistry(verbose=False)
-    res = compute_geometry(fit_res, config=ToolkitConfig(), registry=reg)
+    res = compute_geometry(
+        fit_res, config=ToolkitConfig(geometry=GeometryConfig(default_tube=None)), registry=reg
+    )
 
     assert res.d_computed is False
     assert res.wavelength_angstrom is None
@@ -63,18 +65,23 @@ def test_wavelength_resolution_priority() -> None:
     parsed_dict = {"wavelength_angstrom": 1.78897}
     parsed_obj = SimpleNamespace(wavelength_angstrom=1.78897)
 
-    assert resolve_wavelength_angstrom(ToolkitConfig(), None) == (None, "none")
+    no_default_cfg = ToolkitConfig(geometry=GeometryConfig(default_tube=None))
+    assert resolve_wavelength_angstrom(no_default_cfg, None) == (None, "none")
+    assert resolve_wavelength_angstrom(ToolkitConfig(), None) == (
+        pytest.approx(1.540593),
+        "assumed_cu_default",
+    )
     assert resolve_wavelength_angstrom(ToolkitConfig(), parsed_dict) == (1.78897, "parsed")
     assert resolve_wavelength_angstrom(ToolkitConfig(), parsed_obj) == (1.78897, "parsed")
 
     rad_cfg = ToolkitConfig(
-        radiation=RadiationConfig(lambda_kalpha1=1.54056, lambda_kalpha2=1.54439)
+        radiation=RadiationConfig(lambda_kalpha1=1.540593, lambda_kalpha2=1.544427)
     )
-    assert resolve_wavelength_angstrom(rad_cfg, parsed_dict) == (1.54056, "explicit")
+    assert resolve_wavelength_angstrom(rad_cfg, parsed_dict) == (1.540593, "explicit")
 
     explicit_cfg = ToolkitConfig(
         geometry=GeometryConfig(wavelength_angstrom=0.70930),
-        radiation=RadiationConfig(lambda_kalpha1=1.54056, lambda_kalpha2=1.54439),
+        radiation=RadiationConfig(lambda_kalpha1=1.540593, lambda_kalpha2=1.544427),
     )
     assert resolve_wavelength_angstrom(explicit_cfg, parsed_dict) == (0.70930, "explicit")
 
@@ -94,7 +101,7 @@ def test_goniometer_radius_precedence() -> None:
 
 
 def test_bragg_d_spacing_and_sigma_d_match_stage5_formula() -> None:
-    lam = 1.54056
+    lam = 1.540593
     tt_obs = 64.9506
     sig_s = 0.0006
     sig_u = 0.0005
@@ -136,7 +143,7 @@ def test_compute_geometry_with_calibration_and_missing_sigma() -> None:
     fit_res = _mock_fit_result()
     cal = SimpleNamespace(calibrated=True, zero_shift_deg=0.02, sigma_zero_deg=0.001)
     cfg = ToolkitConfig(
-        geometry=GeometryConfig(wavelength_angstrom=1.54056, goniometer_radius_mm=280.0)
+        geometry=GeometryConfig(wavelength_angstrom=1.540593, goniometer_radius_mm=280.0)
     )
     reg = GateRegistry(verbose=False)
     res = compute_geometry(fit_res, config=cfg, calibration_result=cal, registry=reg)
@@ -158,7 +165,7 @@ def test_compute_geometry_with_calibration_and_missing_sigma() -> None:
 def _microstructure_inputs(fwhms=(0.30, 0.34, 0.40)):
     fit = SimpleNamespace(peaks=tuple(SimpleNamespace(fwhm_deg=w) for w in fwhms))
     geometry = SimpleNamespace(
-        wavelength_angstrom=1.54056,
+        wavelength_angstrom=1.540593,
         peaks=tuple(
             SimpleNamespace(two_theta_corr_deg=30.0 + i * 12.0)
             for i in range(len(fwhms))

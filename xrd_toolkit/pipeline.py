@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Mapping, Optional, Union
 
 from .background import BackgroundResult, estimate_background
@@ -12,6 +13,7 @@ from .config import (
     GateRegistry,
     IngestionConfig,
     MetadataConfig,
+    Provenance,
     ProvenanceEntry,
     ToolkitConfig,
 )
@@ -288,6 +290,22 @@ def run_pipeline(
         registry=registry,
     )
 
+    # Record USER_ASSUMED provenance when geometry fell back to the default-tube
+    # wavelength (scan_data.provenance itself stays frozen/untouched).
+    effective_provenance = dict(provenance)
+    lam_src = geom_result.wavelength_source
+    if lam_src.startswith("assumed_") and lam_src.endswith("_default"):
+        tube_tag = lam_src[len("assumed_") : -len("_default")].upper()
+        effective_provenance["wavelength_angstrom"] = ProvenanceEntry(
+            field_name="wavelength_angstrom",
+            value=geom_result.wavelength_angstrom,
+            provenance=Provenance.USER_ASSUMED,
+            source_detail=(
+                f"Assumed {tube_tag} K-alpha-1 wavelength fallback "
+                "(no explicit, header, or parsed wavelength available)"
+            ),
+        )
+
     # --- Module 6a: Formal Validation (V1-V3, V5) & CorrelationDiagnosisReport ---
     diagnostics_result = run_diagnostics(
         scan_data=scan_data,
@@ -319,7 +337,7 @@ def run_pipeline(
 
     return PipelineResult(
         scan_data=scan_data,
-        provenance=provenance,
+        provenance=MappingProxyType(effective_provenance),
         preproc_result=preproc_result,
         bg_result=bg_result,
         strip_result=strip_result,

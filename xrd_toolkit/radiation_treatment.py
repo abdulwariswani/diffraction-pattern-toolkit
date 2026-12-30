@@ -20,6 +20,7 @@ from .constants import (
     CU_KBETA1_WAVELENGTH_ANGSTROM,
     DEFAULT_KALPHA2_INTENSITY_RATIO,
     LAB6_SRM_660C_A_ANGSTROM,
+    TUBE_WAVELENGTHS_ANGSTROM,
     poisson_variance_floor,
 )
 
@@ -180,6 +181,26 @@ def strip_kalpha2(
 
     wavelength_ratio = _resolve_wavelength_ratio(cfg, meta)
 
+    # Lowest-priority fallback: when no explicit/config/parsed wavelengths exist and the
+    # declared radiation does not contradict the configured default tube, assume that
+    # tube's K-alpha doublet (e.g. Cu) rather than skipping the strip entirely.
+    assumed_doublet_warning: Optional[str] = None
+    if (
+        wavelength_ratio is None
+        and not explicit_absence
+        and cfg.default_tube is not None
+    ):
+        tube_key = str(cfg.default_tube).strip().lower()
+        radiation_text = str(meta.get("radiation", "")).strip().lower()
+        if tube_key in TUBE_WAVELENGTHS_ANGSTROM and (
+            radiation_text in {"", "unknown", "none"}
+            or radiation_text == tube_key
+            or radiation_text.startswith(f"{tube_key} ")
+        ):
+            lam1, lam2, _ = TUBE_WAVELENGTHS_ANGSTROM[tube_key]
+            wavelength_ratio = float(lam2) / float(lam1)
+            assumed_doublet_warning = f"KALPHA2_ASSUMED_{tube_key.upper()}_DOUBLET"
+
     skip_reason: Optional[str] = None
     mode_used = "rachinger_4pt"
     if mode == "off":
@@ -225,7 +246,7 @@ def strip_kalpha2(
     prep = _prepare_kalpha2_4pt_stencils(
         x,
         rho=rho,
-        r=r,
+        r=r if r is not None else wavelength_ratio,
         x_first_usable=x_first_usable,
         config=cfg,
         metadata=meta,
@@ -266,7 +287,12 @@ def strip_kalpha2(
         vlinear[i] = var[i] + rho_sq * float(np.dot(prep.w2_sq_arr[k], vlinear[j2 : j2 + 2]))
 
     first = float(x[np.flatnonzero(prep.valid)[0]]) if prep.valid.any() else float("nan")
-    warnings = () if prep.shift_is_integer else ("NON_INTEGER_KALPHA2_V1_APPROX",)
+    warnings_list: list[str] = []
+    if not prep.shift_is_integer:
+        warnings_list.append("NON_INTEGER_KALPHA2_V1_APPROX")
+    if assumed_doublet_warning is not None:
+        warnings_list.append(assumed_doublet_warning)
+    warnings = tuple(warnings_list)
     active_registry.gate(
         "Q3_KALPHA2", "Kα₂ stripping applicability", mode_used,
         "uniform grid and resolvable Kα₁/Kα₂ shift", True,

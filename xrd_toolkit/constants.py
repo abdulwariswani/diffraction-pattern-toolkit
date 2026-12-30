@@ -14,7 +14,7 @@ SI_SRM_640F_A_ANGSTROM: float = 5.431144
 
 # Characteristic X-ray wavelengths in Angstrom: (Kalpha1, Kalpha2, Kbeta1).
 TUBE_WAVELENGTHS_ANGSTROM: dict[str, tuple[float, float, float]] = {
-    "cu": (1.54056, 1.54439, 1.39222),
+    "cu": (1.540593, 1.544427, 1.392246),
     "co": (1.78897, 1.79285, 1.62079),
     "fe": (1.93604, 1.93998, 1.75661),
     "cr": (2.28970, 2.29361, 2.08487),

@@ -58,7 +58,7 @@ def _mock_fit_from_lines(
     return SimpleNamespace(peaks=tuple(peaks), sigma_validated=sigma_validated)
 
 
-def _lab6_spec(n: int = 5, *, wavelength: float = 1.54056) -> StandardSpec:
+def _lab6_spec(n: int = 5, *, wavelength: float = 1.540593) -> StandardSpec:
     # First 5 NIST SRM 660c LaB6 reflections (a = 4.15689 A)
     a = 4.15689
     hkls = ("100", "110", "111", "200", "210", "211")[:n]
@@ -132,13 +132,13 @@ def test_greedy_one_to_one_matching() -> None:
 
 def test_four_plus_line_3param_caglioti_recovery_and_predict_h_inst() -> None:
     spec = _lab6_spec(6)
-    ref_2t, _, _ = resolve_reference_two_theta(spec, 1.54056)
+    ref_2t, _, _ = resolve_reference_two_theta(spec, 1.540593)
     true_zero, true_U, true_V, true_W = 0.045, 0.025, -0.008, 0.006
     std_fit = _mock_fit_from_lines(
         list(ref_2t), zero_shift=true_zero, U=true_U, V=true_V, W=true_W
     )
     cfg = ToolkitConfig(
-        geometry=GeometryConfig(wavelength_angstrom=1.54056),
+        geometry=GeometryConfig(wavelength_angstrom=1.540593),
         calibration=CalibrationConfig(standard_path="lab6.asc", standard_spec=spec),
     )
     reg = GateRegistry(verbose=False)
@@ -182,7 +182,7 @@ def test_four_plus_line_3param_caglioti_recovery_and_predict_h_inst() -> None:
 
 def test_three_line_2param_caglioti_fallback() -> None:
     spec = _lab6_spec(3)
-    ref_2t, _, _ = resolve_reference_two_theta(spec, 1.54056)
+    ref_2t, _, _ = resolve_reference_two_theta(spec, 1.540593)
     true_U, true_W = 0.03, 0.005
     std_fit = _mock_fit_from_lines(list(ref_2t), zero_shift=-0.02, U=true_U, V=0.0, W=true_W)
     cfg = ToolkitConfig(
@@ -202,7 +202,7 @@ def test_three_line_2param_caglioti_fallback() -> None:
 
 def test_two_line_skips_caglioti_and_one_line_fails_calibration() -> None:
     spec2 = _lab6_spec(2)
-    ref2, _, _ = resolve_reference_two_theta(spec2, 1.54056)
+    ref2, _, _ = resolve_reference_two_theta(spec2, 1.540593)
     cfg2 = ToolkitConfig(
         calibration=CalibrationConfig(standard_path="lab6.asc", standard_spec=spec2),
     )
@@ -233,7 +233,7 @@ def test_resolve_reference_two_theta_requires_wavelength_for_d() -> None:
 
 def _calibration_for_persistence() -> CalibrationResult:
     spec = _lab6_spec(5)
-    angles, ds, labels = resolve_reference_two_theta(spec, 1.54056)
+    angles, ds, labels = resolve_reference_two_theta(spec, 1.540593)
     fit = _mock_fit_from_lines(list(angles), zero_shift=0.025)
     cal = calibrate_instrument(fit, ToolkitConfig(calibration=CalibrationConfig(
         standard_path="std.xy", standard_spec=spec
@@ -247,8 +247,8 @@ def test_project_roundtrip(tmp_path) -> None:
 
     standard = tmp_path / "standard.xy"
     standard.write_text("standard data\n", encoding="utf-8")
-    config = ProjectConfig(tube="cu", lambda_kalpha1_A=1.54056,
-                           lambda_kalpha2_A=1.54439, default_wavelength_A=1.54056)
+    config = ProjectConfig(tube="cu", lambda_kalpha1_A=1.540593,
+                           lambda_kalpha2_A=1.544427, default_wavelength_A=1.540593)
     cal = _calibration_for_persistence()
     target = tmp_path / "project"
     save_project(target, config=config, calibration=cal,
@@ -270,7 +270,7 @@ def test_calibration_metadata_from_dict_roundtrip(tmp_path) -> None:
     cal = _calibration_for_persistence()
     payload = calibration_to_dict(cal, standard_sha256="abc123",
                                   standard_a_angstrom=4.15689,
-                                  wavelength_angstrom=1.54056,
+                                  wavelength_angstrom=1.540593,
                                   created_utc="2026-01-01T00:00:00Z")
     reconstructed = calibration_from_dict(payload)
     assert reconstructed.calibrated is True
@@ -278,7 +278,7 @@ def test_calibration_metadata_from_dict_roundtrip(tmp_path) -> None:
     metadata = calibration_metadata_from_dict(payload)
     assert metadata["created_utc"] == "2026-01-01T00:00:00Z"
     assert metadata["standard_sha256"] == "abc123"
-    assert metadata["wavelength_angstrom"] == pytest.approx(1.54056)
+    assert metadata["wavelength_angstrom"] == pytest.approx(1.540593)
     assert metadata["standard_a_angstrom"] == pytest.approx(4.15689)
 
 
@@ -290,8 +290,8 @@ def test_recalibrate_project_preserves_config(tmp_path, monkeypatch) -> None:
     standard = tmp_path / "standard.xy"
     standard.write_text("updated data\n", encoding="utf-8")
     project = tmp_path / "project"
-    cfg = ProjectConfig(tube="cu", lambda_kalpha1_A=1.54056,
-                        lambda_kalpha2_A=1.54439, default_wavelength_A=1.54056)
+    cfg = ProjectConfig(tube="cu", lambda_kalpha1_A=1.540593,
+                        lambda_kalpha2_A=1.544427, default_wavelength_A=1.540593)
     config_path = project / "config.json"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps(cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
@@ -316,8 +316,8 @@ def test_recalibrate_project_allows_spec_without_wavelength(tmp_path, monkeypatc
     standard = tmp_path / "standard.xy"
     standard.write_text("data\n", encoding="utf-8")
     project = tmp_path / "project"
-    config = ProjectConfig(tube="cu", lambda_kalpha1_A=1.54056,
-                           lambda_kalpha2_A=1.54439, default_wavelength_A=1.54056)
+    config = ProjectConfig(tube="cu", lambda_kalpha1_A=1.540593,
+                           lambda_kalpha2_A=1.544427, default_wavelength_A=1.540593)
     project.mkdir()
     (project / "config.json").write_text(json.dumps(config.to_dict()), encoding="utf-8")
     cal = _calibration_for_persistence()

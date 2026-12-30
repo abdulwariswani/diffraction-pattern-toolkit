@@ -30,7 +30,7 @@ def test_auto_mode_skips_unknown_metadata_and_records_not_applicable() -> None:
     registry = GateRegistry(verbose=False)
 
     result = strip_kalpha2(
-        x, net, var, config=RadiationConfig(), metadata={}, registry=registry
+        x, net, var, config=RadiationConfig(default_tube=None), metadata={}, registry=registry
     )
 
     assert result.applied is False

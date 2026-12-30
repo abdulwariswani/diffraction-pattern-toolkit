@@ -9,6 +9,7 @@ from typing import Any, Mapping, Optional
 import numpy as np
 
 from .config import GateRegistry, GeometryConfig, ToolkitConfig
+from .constants import TUBE_WAVELENGTHS_ANGSTROM
 
 
 @dataclass(frozen=True)
@@ -72,10 +73,8 @@ def _meta_value(parsed_metadata: Optional[Any], key: str) -> Optional[float]:
 def resolve_wavelength_angstrom(
     config: Optional[Any], parsed_metadata: Optional[Any] = None
 ) -> tuple[Optional[float], str]:
-    """Resolve wavelength with priority: explicit config > radiation config > parsed metadata > None.
-
-    Never silently assumes Cu K-alpha-1.
-    """
+    """Resolve wavelength with priority: explicit config > radiation config > parsed metadata
+    > default_tube fallback > None."""
     geom_cfg = _geometry_config(config)
     if geom_cfg.wavelength_angstrom is not None:
         lam = float(geom_cfg.wavelength_angstrom)
@@ -97,6 +96,14 @@ def resolve_wavelength_angstrom(
         val = _meta_value(parsed_metadata, key)
         if val is not None and val > 0.0:
             return val, "parsed"
+
+    default_tube = getattr(geom_cfg, "default_tube", None)
+    if default_tube is not None:
+        tube_key = str(default_tube).strip().lower()
+        if tube_key in TUBE_WAVELENGTHS_ANGSTROM:
+            return float(TUBE_WAVELENGTHS_ANGSTROM[tube_key][0]), (
+                f"assumed_{tube_key}_default"
+            )
 
     return None, "none"
 
@@ -195,6 +202,9 @@ def compute_geometry(
 
     if lam is None:
         warnings.append("WAVELENGTH_MISSING_D_SKIPPED")
+    elif lam_src.startswith("assumed_") and lam_src.endswith("_default"):
+        tube_tag = lam_src[len("assumed_") : -len("_default")].upper()
+        warnings.append(f"WAVELENGTH_ASSUMED_{tube_tag}_FALLBACK")
     if radius_src == "assumed_fallback":
         warnings.append("GONIOMETER_RADIUS_ASSUMED_FALLBACK")
 
