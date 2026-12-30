@@ -21,7 +21,7 @@ from .detection import DetectionResult, detect_peaks
 from .diagnostics import DiagnosticsResult, run_diagnostics
 from .export import ExportResult, export_csv_tables_and_roundtrip_assert
 from .fitting import FitResult, fit_profile_groups
-from .geometry import GeometryResult, compute_geometry
+from .geometry import GeometryResult, compute_geometry, resolve_wavelength_angstrom
 from .ingestion import ScanData, ingest_scan, verify_raw_integrity
 from .preprocessing import PreprocessedScan, apply_optional_roi_and_unit_conversion
 from .radiation_treatment import StripResult, stage2_net_variance, strip_kalpha2
@@ -114,6 +114,13 @@ def _run_stages_1_to_3c(
         registry=registry,
     )
 
+    # Resolve the primary wavelength once so Stage 3 K-alpha-2 stripping can verify
+    # that the assumed default tube is compatible with it.
+    primary_wavelength, _ = resolve_wavelength_angstrom(
+        eff_cfg,
+        scan_data.metadata,
+        default_tube=eff_cfg.default_tube,
+    )
     net_var = stage2_net_variance(preproc_result.y_smp, bg_result)
     strip_result = strip_kalpha2(
         preproc_result.x_smp,
@@ -122,6 +129,8 @@ def _run_stages_1_to_3c(
         config=eff_cfg.radiation,
         metadata=dict(scan_data.metadata),
         registry=registry,
+        default_tube=eff_cfg.default_tube,
+        primary_wavelength=primary_wavelength,
     )
 
     detection_result = detect_peaks(
@@ -288,6 +297,7 @@ def run_pipeline(
         calibration_result=cal_result,
         parsed_metadata=scan_data.metadata,
         registry=registry,
+        default_tube=eff_cfg.default_tube,
     )
 
     # Record USER_ASSUMED provenance when geometry fell back to the default-tube

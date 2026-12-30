@@ -334,7 +334,6 @@ class RadiationConfig(SubConfig):
     kalpha2_ratio: float = DEFAULT_KALPHA2_INTENSITY_RATIO
     uniform_step_rtol: float = 0.05
     min_shift_steps: float = 2.0
-    default_tube: Optional[str] = "cu"
 
     def __post_init__(self) -> None:
         self.validate()
@@ -356,11 +355,6 @@ class RadiationConfig(SubConfig):
             raise ValueError("uniform_step_rtol must be >= 0.")
         if self.min_shift_steps <= 0:
             raise ValueError("min_shift_steps must be > 0.")
-        if self.default_tube is not None and self.default_tube.lower() not in TUBE_WAVELENGTHS_ANGSTROM:
-            raise ValueError(
-                f"default_tube must be one of {sorted(TUBE_WAVELENGTHS_ANGSTROM)} or None; "
-                f"got {self.default_tube!r}."
-            )
 
 
 @dataclass
@@ -455,7 +449,6 @@ class GeometryConfig(SubConfig):
     wavelength_angstrom: Optional[float] = None
     goniometer_radius_mm: Optional[float] = None
     assumed_R_mm: Optional[float] = 240.0
-    default_tube: Optional[str] = "cu"
 
     def __post_init__(self) -> None:
         self.validate()
@@ -473,11 +466,6 @@ class GeometryConfig(SubConfig):
             not math.isfinite(self.assumed_R_mm) or self.assumed_R_mm <= 0
         ):
             raise ValueError("assumed_R_mm must be finite and > 0 when provided.")
-        if self.default_tube is not None and self.default_tube.lower() not in TUBE_WAVELENGTHS_ANGSTROM:
-            raise ValueError(
-                f"default_tube must be one of {sorted(TUBE_WAVELENGTHS_ANGSTROM)} or None; "
-                f"got {self.default_tube!r}."
-            )
 
 
 @dataclass
@@ -626,6 +614,7 @@ class ToolkitConfig:
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     diagnostics: DiagnosticsConfig = field(default_factory=DiagnosticsConfig)
     export: ExportConfig = field(default_factory=ExportConfig)
+    default_tube: Optional[str] = "cu"
     schema_version: str = SCHEMA_VERSION
     verbose_gates: bool = True
 
@@ -644,6 +633,14 @@ class ToolkitConfig:
         self.calibration.validate()
         self.diagnostics.validate()
         self.export.validate()
+        if (
+            self.default_tube is not None
+            and self.default_tube.lower() not in TUBE_WAVELENGTHS_ANGSTROM
+        ):
+            raise ValueError(
+                f"default_tube must be one of {sorted(TUBE_WAVELENGTHS_ANGSTROM)} or None; "
+                f"got {self.default_tube!r}."
+            )
         if not self.schema_version or not isinstance(self.schema_version, str):
             raise ValueError("ToolkitConfig.schema_version must be a non-empty string.")
 

@@ -102,7 +102,7 @@ def test_run_pipeline_in_memory_without_calibration_or_export(tmp_path: Path) ->
     )
     cfg = ToolkitConfig(
         background=BackgroundConfig(snip_bias_trials=4),
-        radiation=RadiationConfig(default_tube=None),
+        default_tube=None,
         detection=DetectionConfig(
             snr_threshold=None,
             n_sim=30,
@@ -225,7 +225,7 @@ def test_external_standard_calibration_isolates_registries_and_updates_m4(
     cfg = ToolkitConfig(
         preprocessing=PreprocessingConfig(sample_roi_deg=(32.0, 60.0)),
         background=BackgroundConfig(snip_bias_trials=4),
-        radiation=RadiationConfig(default_tube=None),
+        default_tube=None,
         detection=DetectionConfig(snr_threshold=4.5),
         geometry=GeometryConfig(wavelength_angstrom=1.540593),
         calibration=CalibrationConfig(standard_path=str(std_path), standard_spec=spec),
@@ -420,3 +420,56 @@ def test_headerless_scan_defaults_to_cu_and_strips_kalpha2(tmp_path: Path) -> No
     assert res.provenance["wavelength_angstrom"].provenance == Provenance.USER_ASSUMED
     assert len(res.fit_result.peaks) == 6
     assert all(p.d_spacing_angstrom is not None for p in res.geometry_result.peaks)
+
+
+def test_explicit_non_cu_geometry_wavelength_prevents_cu_kalpha2_stripping(tmp_path: Path) -> None:
+    """GeometryConfig(wavelength_angstrom=Co) on a headerless Co scan must not trigger Cu stripping."""
+    co_ka1, co_ka2 = 1.78897, 1.79285
+    co_scan = _write_synthetic_xy(
+        tmp_path / "co_headerless.xy",
+        seed=701,
+        x_min=35.0,
+        x_max=100.0,
+        step=0.02,
+        peak_centers=(45.0, 60.0, 75.0, 90.0),
+        peak_heights=(1500.0, 1800.0, 1600.0, 1400.0),
+        peak_fwhms=(0.20, 0.20, 0.20, 0.20),
+        peak_etas=(0.4, 0.4, 0.4, 0.4),
+        kalpha2_ratio=0.5,
+        lambda_ka1=co_ka1,
+        lambda_ka2=co_ka2,
+        header_lines=None,
+    )
+    cfg = ToolkitConfig(
+        geometry=GeometryConfig(wavelength_angstrom=co_ka1),
+        verbose_gates=False,
+    )
+    res = run_pipeline(co_scan, config=cfg)
+
+    assert res.geometry_result.wavelength_angstrom == pytest.approx(co_ka1)
+    assert res.geometry_result.wavelength_source == "explicit"
+    assert res.strip_result.applied is False
+    assert "KALPHA2_STATUS_UNKNOWN" in res.strip_result.warnings
+    assert res.registry.get("Q6_GEOMETRY").criterion == "explicit or parsed wavelength"
+
+
+def test_single_default_tube_none_opts_out_of_both_stripping_and_geometry(tmp_path: Path) -> None:
+    """A single ToolkitConfig(default_tube=None) disables both Cu Kα2 and Cu d-spacing fallback."""
+    bare_scan = _write_synthetic_xy(
+        tmp_path / "bare_optout.xy",
+        seed=702,
+        x_min=35.0,
+        x_max=80.0,
+        step=0.02,
+        peak_centers=(45.0, 65.0),
+        peak_heights=(1200.0, 1000.0),
+        peak_fwhms=(0.20, 0.20),
+        peak_etas=(0.4, 0.4),
+        header_lines=None,
+    )
+    res = run_pipeline(bare_scan, config=ToolkitConfig(default_tube=None, verbose_gates=False))
+
+    assert res.strip_result.applied is False
+    assert res.geometry_result.d_computed is False
+    assert res.geometry_result.wavelength_angstrom is None
+    assert res.registry.get("Q6_GEOMETRY").criterion == "explicit or parsed wavelength"

@@ -138,9 +138,8 @@ def test_unknown_metadata_never_assumes_wavelength_or_raw_status(tmp_path: Path)
 
     cfg = ToolkitConfig(
         background=BackgroundConfig(snip_bias_trials=4),
-        radiation=RadiationConfig(default_tube=None),
         detection=DetectionConfig(snr_threshold=4.5),
-        geometry=GeometryConfig(default_tube=None),
+        default_tube=None,
         verbose_gates=False,
     )
     res = run_pipeline(scan_path, config=cfg)

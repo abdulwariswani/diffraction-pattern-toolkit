@@ -41,7 +41,7 @@ def test_missing_wavelength_skips_d_spacing_and_uncalibrated_is_none() -> None:
     fit_res = _mock_fit_result()
     reg = GateRegistry(verbose=False)
     res = compute_geometry(
-        fit_res, config=ToolkitConfig(geometry=GeometryConfig(default_tube=None)), registry=reg
+        fit_res, config=ToolkitConfig(default_tube=None), registry=reg
     )
 
     assert res.d_computed is False
@@ -65,7 +65,7 @@ def test_wavelength_resolution_priority() -> None:
     parsed_dict = {"wavelength_angstrom": 1.78897}
     parsed_obj = SimpleNamespace(wavelength_angstrom=1.78897)
 
-    no_default_cfg = ToolkitConfig(geometry=GeometryConfig(default_tube=None))
+    no_default_cfg = ToolkitConfig(default_tube=None)
     assert resolve_wavelength_angstrom(no_default_cfg, None) == (None, "none")
     assert resolve_wavelength_angstrom(ToolkitConfig(), None) == (
         pytest.approx(1.540593),
@@ -258,3 +258,13 @@ def test_non_cu_radiation_labels_never_receive_cu_default_wavelength(label: str)
     assert res.wavelength_source == "none"
     assert "WAVELENGTH_MISSING_D_SKIPPED" in res.warnings
     assert all(p.d_spacing_angstrom is None for p in res.peaks)
+
+
+def test_q6_gate_criterion_states_assumed_cu_when_default_used() -> None:
+    fit_res = _mock_fit_result()
+    reg = GateRegistry(verbose=False)
+    res = compute_geometry(fit_res, config=ToolkitConfig(), registry=reg)
+
+    assert res.wavelength_source == "assumed_cu_default"
+    assert reg.records[-1].id == "Q6_GEOMETRY"
+    assert reg.records[-1].criterion == "assumed Cu default wavelength"

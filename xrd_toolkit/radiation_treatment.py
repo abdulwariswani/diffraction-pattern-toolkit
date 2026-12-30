@@ -116,6 +116,9 @@ def _linear2(xq: float, x: np.ndarray) -> tuple[int, np.ndarray]:
     return j, np.array([1.0 - t, t])
  
  
+_UNSET_TUBE: Any = object()
+
+
 def strip_kalpha2(
     x: Sequence[float],
     net: Sequence[float],
@@ -127,6 +130,8 @@ def strip_kalpha2(
     config: Optional[RadiationConfig] = None,
     metadata: Optional[dict[str, Any]] = None,
     registry: Optional[GateRegistry] = None,
+    default_tube: Any = _UNSET_TUBE,
+    primary_wavelength: Optional[float] = None,
 ) -> StripResult:
     """Strip K-alpha-2 recursively in ascending 2θ order.
  
@@ -182,41 +187,59 @@ def strip_kalpha2(
 
     wavelength_ratio = _resolve_wavelength_ratio(cfg, meta)
 
-    # Lowest-priority fallback: when no explicit/config/parsed wavelengths exist and the
-    # declared radiation does not contradict the configured default tube, assume that
-    # tube's K-alpha doublet (e.g. Cu) rather than skipping the strip entirely.
-    assumed_doublet_warning: Optional[str] = None
-    has_single_wavelength = any(
-        meta.get(key) is not None
-        for key in (
-            "wavelength_angstrom",
-            "lambda_kalpha1",
-            "k_alpha1_angstrom",
-            "lambda_kalpha2",
-            "k_alpha2_angstrom",
-        )
+    eff_default_tube = (
+        default_tube
+        if default_tube is not _UNSET_TUBE
+        else (getattr(config, "default_tube", "cu") if config is not None else "cu")
     )
-    if (
-        wavelength_ratio is None
-        and not explicit_absence
-        and cfg.default_tube is not None
-        and not has_single_wavelength
-        and radiation_matches_tube(meta.get("radiation"), cfg.default_tube)
+    if eff_default_tube is not None:
+        eff_default_tube = str(eff_default_tube).strip().lower()
+        if eff_default_tube not in TUBE_WAVELENGTHS_ANGSTROM:
+            raise ValueError(
+                f"default_tube must be one of {sorted(TUBE_WAVELENGTHS_ANGSTROM)} or None; "
+                f"got {eff_default_tube!r}."
+            )
+    if primary_wavelength is not None and (
+        not np.isfinite(float(primary_wavelength)) or float(primary_wavelength) <= 0.0
     ):
-        tube_key = str(cfg.default_tube).strip().lower()
-        lam1, lam2, _ = TUBE_WAVELENGTHS_ANGSTROM[tube_key]
-        wavelength_ratio = float(lam2) / float(lam1)
-        assumed_doublet_warning = f"KALPHA2_ASSUMED_{tube_key.upper()}_DOUBLET"
+        raise ValueError("primary_wavelength must be finite and > 0 when provided.")
 
     skip_reason: Optional[str] = None
     mode_used = "rachinger_4pt"
+    assumed_doublet_warning: Optional[str] = None
     if mode == "off":
         skip_reason, mode_used = "KALPHA2_DISABLED_BY_CONFIG", "off"
     elif mode == "auto":
         if explicit_absence:
             skip_reason, mode_used = "KALPHA2_ABSENT_OR_ALREADY_STRIPPED", "auto_skipped"
         elif not explicit_presence and wavelength_ratio is None:
-            skip_reason, mode_used = "KALPHA2_STATUS_UNKNOWN", "auto_skipped"
+            has_single_wavelength = (
+                meta.get("wavelength_angstrom") is not None
+                or meta.get("k_alpha1_angstrom") is not None
+                or meta.get("lambda_kalpha1") is not None
+            )
+            if eff_default_tube is not None:
+                tube_lam1, tube_lam2, _ = TUBE_WAVELENGTHS_ANGSTROM[eff_default_tube]
+                is_default_compatible = (
+                    primary_wavelength is None
+                    or abs(float(primary_wavelength) - float(tube_lam1)) < 0.001
+                )
+            else:
+                tube_lam1 = tube_lam2 = 0.0
+                is_default_compatible = False
+
+            if (
+                eff_default_tube is not None
+                and not has_single_wavelength
+                and is_default_compatible
+                and radiation_matches_tube(meta.get("radiation"), eff_default_tube)
+            ):
+                wavelength_ratio = float(tube_lam2) / float(tube_lam1)
+                if r is None:
+                    ratio = wavelength_ratio
+                assumed_doublet_warning = f"KALPHA2_ASSUMED_{eff_default_tube.upper()}_DOUBLET"
+            else:
+                skip_reason, mode_used = "KALPHA2_STATUS_UNKNOWN", "auto_skipped"
 
     if skip_reason is not None:
         active_registry.gate(

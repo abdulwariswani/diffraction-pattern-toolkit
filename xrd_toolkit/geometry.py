@@ -82,8 +82,26 @@ def _meta_str(parsed_metadata: Optional[Any], key: str) -> Optional[str]:
     return str(value)
 
 
+_UNSET_TUBE: Any = object()
+
+
+def _resolve_default_tube(config: Optional[Any], default_tube: Any) -> Optional[str]:
+    tube = default_tube if default_tube is not _UNSET_TUBE else getattr(config, "default_tube", "cu")
+    if tube is None:
+        return None
+    key = str(tube).strip().lower()
+    if key not in TUBE_WAVELENGTHS_ANGSTROM:
+        raise ValueError(
+            f"default_tube must be one of {sorted(TUBE_WAVELENGTHS_ANGSTROM)} or None; got {tube!r}."
+        )
+    return key
+
+
 def resolve_wavelength_angstrom(
-    config: Optional[Any], parsed_metadata: Optional[Any] = None
+    config: Optional[Any],
+    parsed_metadata: Optional[Any] = None,
+    *,
+    default_tube: Any = _UNSET_TUBE,
 ) -> tuple[Optional[float], str]:
     """Resolve wavelength with priority: explicit config > radiation config > parsed metadata
     > default_tube fallback > None."""
@@ -109,8 +127,8 @@ def resolve_wavelength_angstrom(
         if val is not None and val > 0.0:
             return val, "parsed"
 
-    if geom_cfg.default_tube is not None:
-        tube_key = geom_cfg.default_tube.lower()
+    tube_key = _resolve_default_tube(config, default_tube)
+    if tube_key is not None:
         rad_meta = _meta_str(parsed_metadata, "radiation")
         if radiation_matches_tube(rad_meta, tube_key):
             return float(TUBE_WAVELENGTHS_ANGSTROM[tube_key][0]), f"assumed_{tube_key}_default"
@@ -204,10 +222,14 @@ def compute_geometry(
     calibration_result: Optional[Any] = None,
     parsed_metadata: Optional[Any] = None,
     registry: Optional[GateRegistry] = None,
+    *,
+    default_tube: Any = _UNSET_TUBE,
 ) -> GeometryResult:
     """Compute Bragg d-spacings and propagated uncertainties from a ``FitResult``."""
     warnings: list[str] = []
-    lam, lam_src = resolve_wavelength_angstrom(config, parsed_metadata)
+    lam, lam_src = resolve_wavelength_angstrom(
+        config, parsed_metadata, default_tube=default_tube
+    )
     radius_mm, radius_src = resolve_goniometer_radius_mm(config, parsed_metadata)
 
     if lam is None:
@@ -226,6 +248,12 @@ def compute_geometry(
         zero_shift_deg = None
         sigma_zero_deg = None
         warnings.append("UNCALIBRATED_ZERO_SHIFT_NONE")
+
+    if lam_src.startswith("assumed_") and lam_src.endswith("_default"):
+        tube_tag = lam_src[len("assumed_") : -len("_default")].capitalize()
+        q6_criterion = f"assumed {tube_tag} default wavelength"
+    else:
+        q6_criterion = "explicit or parsed wavelength"
 
     geom_peaks: list[GeometryPeak] = []
     for pk in fit_result.peaks:
@@ -254,7 +282,7 @@ def compute_geometry(
             "Q6_GEOMETRY",
             "Bragg geometry & d-spacing",
             f"d_computed={lam is not None}",
-            "explicit or parsed wavelength",
+            q6_criterion,
             True if lam is not None else None,
             (
                 f"wavelength_angstrom={lam}, wavelength_source={lam_src}, "
