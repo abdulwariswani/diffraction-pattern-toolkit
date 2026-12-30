@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import numpy as np
@@ -27,6 +28,30 @@ CU_KBETA1_WAVELENGTH_ANGSTROM: float = TUBE_WAVELENGTHS_ANGSTROM["cu"][2]
 
 CU_KALPHA_RATIO: float = CU_KALPHA2_WAVELENGTH_ANGSTROM / CU_KALPHA1_WAVELENGTH_ANGSTROM
 DEFAULT_KALPHA2_INTENSITY_RATIO: float = 0.5
+
+_RADIATION_TUBE_RE = re.compile(
+    r"(copper|cobalt|molybdenum|chromium|iron|silver|cu|co|mo|cr|fe|ag)(?=$|[^a-z]|k)"
+)
+_RADIATION_NAME_TO_SYMBOL: dict[str, str] = {
+    "copper": "cu",
+    "cobalt": "co",
+    "molybdenum": "mo",
+    "chromium": "cr",
+    "iron": "fe",
+    "silver": "ag",
+}
+
+
+def radiation_matches_tube(radiation: Any, tube: str) -> bool:
+    """Return True when header ``radiation`` is unset/unknown or matches ``tube``."""
+    text = str(radiation or "").strip().lower()
+    if text in {"", "unknown", "none"}:
+        return True
+    match = _RADIATION_TUBE_RE.match(text)
+    if match is None:
+        return False
+    token = match.group(1)
+    return _RADIATION_NAME_TO_SYMBOL.get(token, token) == tube.strip().lower()
 
 
 def poisson_variance_floor(counts: Any, g: float) -> np.ndarray:

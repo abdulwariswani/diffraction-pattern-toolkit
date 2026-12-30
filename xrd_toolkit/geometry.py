@@ -9,7 +9,7 @@ from typing import Any, Mapping, Optional
 import numpy as np
 
 from .config import GateRegistry, GeometryConfig, ToolkitConfig
-from .constants import TUBE_WAVELENGTHS_ANGSTROM
+from .constants import TUBE_WAVELENGTHS_ANGSTROM, radiation_matches_tube
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,18 @@ def _meta_value(parsed_metadata: Optional[Any], key: str) -> Optional[float]:
     return val
 
 
+def _meta_str(parsed_metadata: Optional[Any], key: str) -> Optional[str]:
+    if parsed_metadata is None:
+        return None
+    if isinstance(parsed_metadata, Mapping):
+        value = parsed_metadata.get(key)
+    else:
+        value = getattr(parsed_metadata, key, None)
+    if value is None:
+        return None
+    return str(value)
+
+
 def resolve_wavelength_angstrom(
     config: Optional[Any], parsed_metadata: Optional[Any] = None
 ) -> tuple[Optional[float], str]:
@@ -97,13 +109,11 @@ def resolve_wavelength_angstrom(
         if val is not None and val > 0.0:
             return val, "parsed"
 
-    default_tube = getattr(geom_cfg, "default_tube", None)
-    if default_tube is not None:
-        tube_key = str(default_tube).strip().lower()
-        if tube_key in TUBE_WAVELENGTHS_ANGSTROM:
-            return float(TUBE_WAVELENGTHS_ANGSTROM[tube_key][0]), (
-                f"assumed_{tube_key}_default"
-            )
+    if geom_cfg.default_tube is not None:
+        tube_key = geom_cfg.default_tube.lower()
+        rad_meta = _meta_str(parsed_metadata, "radiation")
+        if radiation_matches_tube(rad_meta, tube_key):
+            return float(TUBE_WAVELENGTHS_ANGSTROM[tube_key][0]), f"assumed_{tube_key}_default"
 
     return None, "none"
 

@@ -234,3 +234,27 @@ def test_compute_scherrer_or_wh_wh_edge_cases() -> None:
     assert nonfinite.peaks[1].excluded_from_wh is True
     assert nonfinite.n_broadened_peaks == 2
     assert all(math.isfinite(pk.beta_sample_deg) for pk in nonfinite.peaks)
+
+
+@pytest.mark.parametrize("label", ["Cu", "CuKa", "Cu-Ka", "Cu_Ka", "CuKα", "Copper"])
+def test_cu_radiation_spellings_receive_cu_default_wavelength(label: str) -> None:
+    lam, src = resolve_wavelength_angstrom(ToolkitConfig(), {"radiation": label})
+    assert lam == pytest.approx(1.540593)
+    assert src == "assumed_cu_default"
+
+
+@pytest.mark.parametrize("label", ["Co", "Cobalt", "Mo", "Molybdenum", "Cr", "Fe", "Ag", "Synchrotron"])
+def test_non_cu_radiation_labels_never_receive_cu_default_wavelength(label: str) -> None:
+    fit_res = _mock_fit_result()
+    reg = GateRegistry(verbose=False)
+    res = compute_geometry(
+        fit_res,
+        config=ToolkitConfig(),
+        parsed_metadata={"radiation": label},
+        registry=reg,
+    )
+    assert res.d_computed is False
+    assert res.wavelength_angstrom is None
+    assert res.wavelength_source == "none"
+    assert "WAVELENGTH_MISSING_D_SKIPPED" in res.warnings
+    assert all(p.d_spacing_angstrom is None for p in res.peaks)

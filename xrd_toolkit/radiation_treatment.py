@@ -22,6 +22,7 @@ from .constants import (
     LAB6_SRM_660C_A_ANGSTROM,
     TUBE_WAVELENGTHS_ANGSTROM,
     poisson_variance_floor,
+    radiation_matches_tube,
 )
 
 R_KA = CU_KALPHA_RATIO
@@ -185,21 +186,27 @@ def strip_kalpha2(
     # declared radiation does not contradict the configured default tube, assume that
     # tube's K-alpha doublet (e.g. Cu) rather than skipping the strip entirely.
     assumed_doublet_warning: Optional[str] = None
+    has_single_wavelength = any(
+        meta.get(key) is not None
+        for key in (
+            "wavelength_angstrom",
+            "lambda_kalpha1",
+            "k_alpha1_angstrom",
+            "lambda_kalpha2",
+            "k_alpha2_angstrom",
+        )
+    )
     if (
         wavelength_ratio is None
         and not explicit_absence
         and cfg.default_tube is not None
+        and not has_single_wavelength
+        and radiation_matches_tube(meta.get("radiation"), cfg.default_tube)
     ):
         tube_key = str(cfg.default_tube).strip().lower()
-        radiation_text = str(meta.get("radiation", "")).strip().lower()
-        if tube_key in TUBE_WAVELENGTHS_ANGSTROM and (
-            radiation_text in {"", "unknown", "none"}
-            or radiation_text == tube_key
-            or radiation_text.startswith(f"{tube_key} ")
-        ):
-            lam1, lam2, _ = TUBE_WAVELENGTHS_ANGSTROM[tube_key]
-            wavelength_ratio = float(lam2) / float(lam1)
-            assumed_doublet_warning = f"KALPHA2_ASSUMED_{tube_key.upper()}_DOUBLET"
+        lam1, lam2, _ = TUBE_WAVELENGTHS_ANGSTROM[tube_key]
+        wavelength_ratio = float(lam2) / float(lam1)
+        assumed_doublet_warning = f"KALPHA2_ASSUMED_{tube_key.upper()}_DOUBLET"
 
     skip_reason: Optional[str] = None
     mode_used = "rachinger_4pt"
