@@ -148,7 +148,14 @@ def write_report(
             if micro.get("phase_targets_deg") is not None:
                 tgts = ", ".join(f"{float(t):.3f}" for t in micro["phase_targets_deg"])
                 tol_txt = f"±{float(micro['phase_tol_deg']):g}°" if micro.get("phase_tol_deg") is not None else ""
-                wh += f'<div><strong>Phase targets (2θ°):</strong> {_esc(tgts)} ({_esc(tol_txt)}) | <strong>Matched:</strong> {_esc(micro.get("n_phase_matched", 0))} | <strong>Excluded:</strong> {_esc(micro.get("n_phase_excluded", 0))}</div>'
+                if micro.get("computed") is False:
+                    phase_status = "Phase matching not evaluated"
+                else:
+                    phase_status = (
+                        f'<strong>Matched:</strong> {_esc(micro.get("n_phase_matched", 0))} | '
+                        f'<strong>Excluded:</strong> {_esc(micro.get("n_phase_excluded", 0))}'
+                    )
+                wh += f'<div><strong>Phase targets (2θ°):</strong> {_esc(tgts)} ({_esc(tol_txt)}) | {phase_status}</div>'
                 unmatched = micro.get("unmatched_targets_deg") or ()
                 if unmatched:
                     wh += f'<div class="muted">Unmatched targets (2θ°): {_esc(", ".join(f"{float(t):.3f}" for t in unmatched))}</div>'

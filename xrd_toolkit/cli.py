@@ -350,7 +350,12 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
     micro_res = None
     if micro:
         x_smp = result.preproc_result.x_smp
-        scan_range = (float(x_smp.min()), float(x_smp.max())) if len(x_smp) >= 2 else None
+        # Phase targets and geometry peaks are in corrected 2θ coordinates.
+        zero_shift = result.geometry_result.zero_shift_deg or 0.0
+        scan_range = (
+            (float(x_smp.min()) - zero_shift, float(x_smp.max()) - zero_shift)
+            if len(x_smp) >= 2 else None
+        )
         micro_res = compute_scherrer_or_wh(
             result.fit_result,
             result.geometry_result,

@@ -3,6 +3,12 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import xrd_toolkit.cli as cli_mod
 
 from xrd_toolkit.cli import main
 from xrd_toolkit.report import write_report
@@ -115,7 +121,6 @@ def test_compare_skips_k_sigma_when_unvalidated_and_warns_mixed_calibration(tmp_
 
 
 def test_cli_inspect_and_batch_include_miniflex_ras_and_asc(tmp_path: Path, capsys, monkeypatch) -> None:
-    import xrd_toolkit.cli as cli_mod
     from tests.test_ingestion import TestRigakuMiniFlexIngestion
 
     scan_dir = tmp_path / "scans"
@@ -149,7 +154,6 @@ def test_cli_inspect_and_batch_include_miniflex_ras_and_asc(tmp_path: Path, caps
 
 
 def test_summary_records_assumed_cu_wavelength_source(tmp_path: Path) -> None:
-    from types import SimpleNamespace
     from xrd_toolkit.cli import _summary
 
     dummy_res = SimpleNamespace(
@@ -171,26 +175,86 @@ def test_summary_records_assumed_cu_wavelength_source(tmp_path: Path) -> None:
     assert summary["wavelength_assumed"] is True
 
 
-def test_cli_micro_requires_phase_or_all_peaks_and_batch_fails_fast(tmp_path: Path) -> None:
+def test_cli_micro_requires_phase_or_all_peaks_and_batch_fails_fast(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
     scan = tmp_path / "scan.xy"
     scan.write_text("30.0\t100\n31.0\t110\n", encoding="utf-8")
 
-    # --micro without --phase/--all-peaks -> exit 3 before any analysis runs.
-    assert main(["analyze", str(scan), "--micro", "--out", str(tmp_path / "o1")]) == 3
-    # Mutually exclusive flags.
-    assert main(["analyze", str(scan), "--micro", "--phase", "30.0", "--all-peaks",
-                 "--out", str(tmp_path / "o2")]) == 3
-    # Invalid --phase / --phase-tol values.
-    assert main(["analyze", str(scan), "--micro", "--phase", "abc",
-                 "--out", str(tmp_path / "o3")]) == 3
-    assert main(["analyze", str(scan), "--micro", "--phase", "30.0", "--phase-tol", "0",
-                 "--out", str(tmp_path / "o4")]) == 3
+    def fail_if_analysis_starts(*args, **kwargs):
+        pytest.fail("Phase options must be validated before analysis starts")
+
+    monkeypatch.setattr(cli_mod, "_run_analyze", fail_if_analysis_starts)
+    cases = [
+        ([], "--micro requires --phase <2theta_deg,...> or --all-peaks."),
+        (["--phase", "30.0", "--all-peaks"], "Cannot pass both --phase and --all-peaks."),
+        (["--phase", "abc"], "Invalid --phase angle 'abc': expected a finite float"),
+        (["--phase", "30.0", "--phase-tol", "0"], "--phase-tol must be finite and positive"),
+    ]
+    for flags, error in cases:
+        assert main(["analyze", str(scan), "--micro", *flags, "--out", str(tmp_path / "out")]) == 3
+        assert f"ERROR: {error}" in capsys.readouterr().err
 
     # Batch validates up-front: fails fast even with a missing/corrupt project.
     proj = tmp_path / "proj"
     proj.mkdir()
     assert main(["batch", str(tmp_path), "--project", str(proj), "--micro",
                  "--out", str(tmp_path / "batch_out")]) == 3
+
+
+@pytest.mark.parametrize(
+    ("zero_shift", "target", "outside"),
+    [(0.1, 19.95, False), (0.1, 59.95, True), (None, 19.95, True)],
+)
+def test_cli_phase_warning_uses_corrected_scan_bounds(
+    tmp_path: Path, monkeypatch, zero_shift, target, outside
+) -> None:
+    import matplotlib.pyplot as plt
+
+    scan = tmp_path / "scan.xy"
+    scan.touch()
+    out = tmp_path / "out"
+    result = SimpleNamespace(
+        preproc_result=SimpleNamespace(x_smp=np.linspace(20.0, 60.0, 21)),
+        fit_result=SimpleNamespace(peaks=(), sigma_validated=False),
+        geometry_result=SimpleNamespace(
+            peaks=(), zero_shift_deg=zero_shift, wavelength_angstrom=1.54,
+            wavelength_source="test",
+        ),
+        calibration_result=SimpleNamespace(calibrated=True, caglioti_model="3_param_UVW"),
+        scan_data=SimpleNamespace(raw_sha256="abc", metadata={}),
+        registry=SimpleNamespace(to_dicts=lambda: []),
+        standard_registry=None,
+    )
+    monkeypatch.setattr(cli_mod, "run_xrd_analysis", lambda *args, **kwargs: result)
+    monkeypatch.setattr(cli_mod, "plot_all", lambda result, dest: dest.mkdir())
+    monkeypatch.setattr(cli_mod, "plot_combined", lambda result: plt.figure())
+    monkeypatch.setattr(cli_mod, "write_report", lambda *args, **kwargs: None)
+
+    assert main(["analyze", str(scan), "--micro", "--phase", str(target), "--out", str(out)]) == 0
+    micro = json.loads((out / "summary.json").read_text(encoding="utf-8"))["microstructure"]
+    assert micro["computed"] is True
+    assert ("PHASE_TARGETS_OUTSIDE_SCAN_RANGE" in micro["warnings"]) == outside
+
+
+@pytest.mark.parametrize("computed", [False, True])
+def test_report_distinguishes_skipped_phase_matching_from_zero_counts(
+    tmp_path: Path, computed: bool
+) -> None:
+    _write_results(tmp_path)
+    summary_path = tmp_path / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["microstructure"] = {
+        "computed": computed, "phase_targets_deg": [19.95], "phase_tol_deg": 0.25,
+        "n_phase_matched": 0, "n_phase_excluded": 0,
+    }
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+
+    text = write_report(tmp_path).read_text(encoding="utf-8")
+    assert "Phase targets (2θ°):</strong> 19.950 (±0.25°)" in text
+    assert ("Phase matching not evaluated" in text) == (not computed)
+    assert ("Matched:</strong> 0" in text) == computed
+    assert ("Excluded:</strong> 0" in text) == computed
 
 
 def test_cli_phase_without_micro_warns_and_report_displays_phase_metadata(
