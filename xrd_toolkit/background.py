@@ -1907,7 +1907,7 @@ def compute_background(
     snip_scale = float(bundle["snip_scale"])
     intensity_units_meta = str((metadata or {}).get("intensity_units", "unknown"))
     bg_warnings: list[str] = []
-    if intensity_floor < 1.0 and (intensity_units_meta != "counts" or med_mask_raw < 10.0 or g * med_mask_raw < 1.0):
+    if intensity_floor < 1.0 and intensity_units_meta != "counts":
         bg_warnings.append("NON_COUNT_INTENSITY_SCALE_DETECTED")
 
     y_net = y_arr - primary_bg

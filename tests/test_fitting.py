@@ -129,6 +129,28 @@ def test_pure_gaussian_fit_pegs_eta_without_singular_covariance() -> None:
     assert pk.area == pytest.approx(_pv_analytic_area(500.0, 0.25, 0.0), rel=1e-3)
 
 
+def test_small_peak_keeps_height_uncertainty() -> None:
+    x = np.arange(43.0, 47.0, 0.01)
+    height = 1e-7
+    y = _pv_single(x, x0=45.0, height=height, fwhm=0.25, eta=0.4)
+    v = np.full_like(x, (height / 20.0) ** 2)
+    cand = PeakCandidate(
+        index=200, two_theta_deg=45.0, height_net=height, snr=20.0,
+        fwhm_est_deg=0.25, left_ip_idx=188, right_ip_idx=212, width_resolved=True,
+    )
+
+    res = fit_profile_groups(
+        x, y, v, np.ones(len(x), dtype=bool), [cand],
+        _make_bg_result(), _make_strip_res(),
+        config=ToolkitConfig(fitting=FittingConfig(fit_local_background=False)),
+    )
+
+    (peak,) = res.peaks
+    assert peak.height == pytest.approx(height, rel=1e-3)
+    assert "height" not in peak.bound_pegged_params
+    assert peak.sigma_height is not None and 0.0 < peak.sigma_height < height
+
+
 def test_underdetermined_group_is_skipped_gracefully() -> None:
     x = np.arange(44.95, 45.05, 0.02)
     y = np.zeros_like(x)
