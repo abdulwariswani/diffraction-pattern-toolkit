@@ -88,6 +88,8 @@ class TestCoreMathAndDispersion:
             BackgroundConfig(snip_max_M_fraction=0.9)
         with pytest.raises(ValueError, match="lambda_primary_A"):
             BackgroundConfig(lambda_primary_A=-1.54)
+        with pytest.raises(ValueError, match="g_rel_uncertainty"):
+            BackgroundConfig(g_rel_uncertainty=-0.01)
 
 
 class TestRefactorGeneralizationRequirements:
@@ -179,6 +181,164 @@ class TestRefactorGeneralizationRequirements:
         # Ensure SNIP variance is NOT borrowed from Chebyshev variance.
         assert res1.poly_var_background is not None
         assert not np.allclose(res1.snip_var_background, res1.poly_var_background)
+
+
+    def test_estimate_g_and_lag_g_unbiased_at_low_counts(self) -> None:
+        from xrd_toolkit import estimate_lag_dispersion_g
+
+        rng = np.random.default_rng(42)
+        x = np.linspace(20.0, 80.0, 2000)
+        y_low = rng.poisson(1.0, size=2000).astype(float)
+
+        g_pt = estimate_g(x, y_low)
+        g_lag = estimate_lag_dispersion_g(y_low, np.ones(len(y_low), dtype=bool), 3)
+        assert 0.8 <= g_pt <= 1.2
+        assert g_lag is not None and 0.8 <= g_lag <= 1.2
+
+        # With peaks on a 1 count/pt background, estimate_g stays unbiased.
+        peaks = np.zeros_like(x)
+        for c, h, gm in ((35.0, 800.0, 0.35), (52.0, 1200.0, 0.45), (68.0, 600.0, 0.30)):
+            z = (x - c) / gm
+            peaks += h * (0.5 / (1.0 + 4.0 * z * z) + 0.5 * np.exp(-4.0 * math.log(2.0) * z * z))
+        y_low_peaks = rng.poisson(1.0 + peaks).astype(float)
+        g_with_peaks = estimate_g(x, y_low_peaks)
+        assert 0.8 <= g_with_peaks <= 1.25
+
+    def test_estimate_g_protects_against_outliers_on_short_scans_and_sparse_masks(self) -> None:
+        rng = np.random.default_rng(7)
+        y39 = rng.poisson(100.0, size=39).astype(float)
+        y39_spike = y39.copy()
+        y39_spike[19] += 10_000.0
+        g_short_spike = estimate_g(np.arange(39, dtype=float), y39_spike)
+        assert 0.5 <= g_short_spike <= 1.5
+
+        y1200 = np.random.default_rng(7).poisson(100.0, size=1200).astype(float)
+        y1200_spike = y1200.copy()
+        y1200_spike[601] += 10_000.0
+        mask4 = np.zeros(1200, dtype=bool)
+        mask4[::4] = True
+        g_mask_clean = estimate_g(np.arange(1200, dtype=float), y1200, mask=mask4)
+        g_mask_spike = estimate_g(np.arange(1200, dtype=float), y1200_spike, mask=mask4)
+        assert g_mask_spike == pytest.approx(g_mask_clean)
+        assert 0.8 <= g_mask_spike <= 1.5
+
+        mask_tiny = np.zeros(1200, dtype=bool)
+        mask_tiny[10:16] = True
+        g_tiny = estimate_g(np.arange(1200, dtype=float), y1200_spike, mask=mask_tiny)
+        assert g_tiny < 5.0
+
+    def test_lag_dispersion_and_background_on_smoothed_decaying_vs_flat_baseline(self) -> None:
+        from xrd_toolkit import estimate_lag_dispersion_g
+
+        rng = np.random.default_rng(11)
+        x = np.linspace(20.0, 80.0, 1200)
+        mean_decay = 800.0 * np.exp(-0.07 * (x - 20.0)) + 50.0
+        mean_flat = np.full_like(x, float(np.mean(mean_decay)))
+        y_dec = np.convolve(
+            np.pad(rng.poisson(mean_decay).astype(float), 1, mode="edge"),
+            np.ones(3) / 3.0,
+            mode="valid",
+        )
+        y_flt = np.convolve(
+            np.pad(rng.poisson(mean_flat).astype(float), 1, mode="edge"),
+            np.ones(3) / 3.0,
+            mode="valid",
+        )
+        mask = np.ones(len(x), dtype=bool)
+
+        g_lag_dec = estimate_lag_dispersion_g(y_dec, mask, 15, background=mean_decay)
+        g_lag_flt = estimate_lag_dispersion_g(y_flt, mask, 15, background=mean_flat)
+        assert g_lag_dec is not None and g_lag_flt is not None
+        assert 0.25 <= g_lag_dec <= 0.45
+        assert abs(g_lag_dec - g_lag_flt) < 0.08
+
+        res_dec = compute_background(
+            x,
+            y_dec,
+            config=BackgroundConfig(method="chebyshev", snip_bias_trials=0),
+            metadata={"scan_processing_status": "smoothed"},
+        )
+        res_flt = compute_background(
+            x,
+            y_flt,
+            config=BackgroundConfig(method="chebyshev", snip_bias_trials=0),
+            metadata={"scan_processing_status": "smoothed"},
+        )
+        assert 0.25 <= res_dec.g <= 0.45
+        assert abs(res_dec.g - res_flt.g) < 0.08
+
+    def test_q1_propagates_finite_sample_g_uncertainty_with_scan_length(self) -> None:
+        rng = np.random.default_rng(10)
+        x_short = np.linspace(20.0, 80.0, 200)
+        y_short = rng.poisson(100.0, size=200).astype(float)
+        res_short = compute_background(
+            x_short,
+            y_short,
+            config=BackgroundConfig(method="chebyshev", snip_bias_trials=0),
+            metadata={"scan_processing_status": "raw"},
+        )
+
+        x_long = np.linspace(20.0, 80.0, 3000)
+        y_long = rng.poisson(100.0, size=3000).astype(float)
+        res_long = compute_background(
+            x_long,
+            y_long,
+            config=BackgroundConfig(method="chebyshev", snip_bias_trials=0),
+            metadata={"scan_processing_status": "raw"},
+        )
+
+        assert res_short.q1["deviation_g_rel"] > 2.0 * res_long.q1["deviation_g_rel"]
+        assert res_short.q1["deviation_g_rel"] >= 0.08
+        assert res_short.q1["passed"] is True
+        assert res_long.q1["passed"] is True
+
+    def test_compute_background_feeds_lag_dispersion_back_on_smoothed_scan(self) -> None:
+        rng = np.random.default_rng(7)
+        x = np.linspace(20.0, 80.0, 1200)
+        y_raw = rng.poisson(100.0, size=1200).astype(float)
+        y_sm = np.convolve(np.pad(y_raw, 1, mode="edge"), np.ones(3) / 3.0, mode="valid")
+
+        res_auto = compute_background(
+            x,
+            y_sm,
+            config=BackgroundConfig(snip_bias_trials=4),
+            metadata={"scan_processing_status": "raw"},
+        )
+        assert 0.25 <= res_auto.g <= 0.45
+        assert res_auto.correlation.g_point < 0.15
+        assert res_auto.correlation.g_bias_ratio is not None
+        assert res_auto.correlation.g_bias_ratio < 0.70
+        assert res_auto.diagnostics["g_smoothing_corrected"] is True
+
+        res_cheb = compute_background(
+            x,
+            y_sm,
+            config=BackgroundConfig(method="chebyshev", snip_bias_trials=0),
+            metadata={"scan_processing_status": "raw"},
+        )
+        assert 0.25 <= res_cheb.g <= 0.45
+        assert "NOISE_SCALE_SMOOTHING_BIASED" in res_cheb.correlation.warnings
+        assert res_cheb.diagnostics["g_smoothing_corrected"] is True
+        assert 0.7 <= res_cheb.q1["chi2_red"] <= 1.3
+
+    def test_compute_background_does_not_inflate_g_on_missed_broad_hump(self) -> None:
+        rng = np.random.default_rng(19)
+        x = np.linspace(20.0, 80.0, 1200)
+        bg = 200.0 + 40.0 * np.sin(2.0 * np.pi * x / 30.0)
+        y = rng.poisson(bg).astype(float)
+
+        res = compute_background(
+            x,
+            y,
+            config=BackgroundConfig(
+                method="chebyshev", bg_order=0, candidate_orders=(0,), snip_bias_trials=0
+            ),
+            metadata={"scan_processing_status": "raw"},
+        )
+
+        assert 0.8 <= res.g <= 1.25
+        assert res.correlation.l_corr_steps > 15
+        assert res.diagnostics["g_smoothing_corrected"] is False
 
 
 class TestMetadataGatedKBetaMasking:

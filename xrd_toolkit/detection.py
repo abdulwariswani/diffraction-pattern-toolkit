@@ -114,8 +114,14 @@ def compute_detection_noise_scale(
     bg_result: Any, config: Optional[Any] = None
 ) -> tuple[float, bool]:
     """Return a guarded detection-only g scale without changing Stage 2 values."""
-    g_point = max(float(getattr(bg_result, "g", 1.0)), 1e-12)
+    g_stage2 = max(float(getattr(bg_result, "g", 1.0)), 1e-12)
     corr = _correlation_result(bg_result)
+    g_point_value = _corr_value(corr, "g_point")
+    g_point = (
+        float(g_point_value)
+        if g_point_value is not None and math.isfinite(float(g_point_value))
+        else g_stage2
+    )
     g_lag_value = _corr_value(corr, "g_lag")
     g_lag = (
         float(g_lag_value)
@@ -136,7 +142,7 @@ def compute_detection_noise_scale(
         or (g_ratio is not None and g_ratio < ratio_threshold)
     )
     del det_cfg  # Configuration is validated here for all supported config forms.
-    return (max(g_point, g_lag or 0.0), True) if guard else (g_point, False)
+    return (max(g_stage2, g_lag or 0.0), True) if guard else (g_stage2, False)
 
 
 def resolve_w_min_deg(

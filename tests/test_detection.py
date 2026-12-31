@@ -435,3 +435,40 @@ def test_calibrate_false_alarm_fast_path_matches_reference_across_regimes(
 
     np.testing.assert_array_equal(cal.detections_by_k, ref_detections)
 
+
+
+def test_detection_smoothing_guard_preserves_bias_check_after_stage2_g_correction() -> None:
+    x = np.arange(20.0, 40.0, 0.02)
+    I1 = np.zeros_like(x)
+    V1 = np.full_like(x, 33.0)
+    valid = np.ones(len(x), dtype=bool)
+    corr = SimpleNamespace(
+        g_point=0.07,
+        g_lag=0.33,
+        g_bias_ratio=0.07 / 0.33,
+        is_correlated=False,
+        acf_values=np.array([]),
+        acf_lags=None,
+        diagnosis_cause="INDETERMINATE",
+    )
+    bg_corrected = SimpleNamespace(
+        g=0.33,
+        background=np.full(len(x), 100.0),
+        var_background=np.full(len(x), 4.0),
+        correlation=corr,
+        diagnostics={"g": 0.33, "scan_processing_status": "unknown", "correlation_diagnostics": corr},
+    )
+    bg_unbiased = _make_bg_result(len(x), g=0.33, g_lag=0.33, scan_processing_status="raw")
+    cfg = ToolkitConfig(detection=DetectionConfig(snr_threshold=3.0))
+
+    g_det, active = compute_detection_noise_scale(bg_corrected, cfg)
+    assert active is True
+    assert g_det == pytest.approx(0.33)
+
+    res_corr = detect_peaks(x, I1, V1, valid, bg_corrected, config=cfg)
+    res_ref = detect_peaks(x, I1, V1, valid, bg_unbiased, config=cfg)
+    assert res_corr.noise_guard_active is True
+    assert res_corr.g_det_used == pytest.approx(0.33)
+    assert "DETECTION_NOISE_SCALE_BIAS_GUARDED" in res_corr.warnings
+    # No double-scaling: sigma_sm matches unguarded V1 already scaled at g=0.33.
+    np.testing.assert_allclose(res_corr.sigma_sm[20:-20], res_ref.sigma_sm[20:-20])

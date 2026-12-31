@@ -15,6 +15,7 @@ from xrd_toolkit import (
     build_group_whitener,
     compute_conditional_covariance,
     fit_profile_groups,
+    resolve_effective_g,
 )
 from xrd_toolkit.fitting import _pv_analytic_area, _pv_single
 
@@ -283,3 +284,35 @@ def test_recovers_overlapping_pseudo_voigt_pair_with_gls() -> None:
     assert res.peaks[1].two_theta_deg == pytest.approx(43.25, abs=0.01)
     assert res.peaks[0].height == pytest.approx(600.0, rel=0.02)
     assert res.peaks[1].height == pytest.approx(400.0, rel=0.02)
+
+
+def test_fitting_keeps_sigma_validated_false_when_stage2_corrected_smoothed_g() -> None:
+    x = np.arange(43.0, 47.0, 0.02)
+    y = _pv_single(x, x0=45.0, height=300.0, fwhm=0.30, eta=0.4)
+    v = np.full_like(x, 9.0)
+    cand = PeakCandidate(
+        index=100, two_theta_deg=45.0, height_net=300.0, snr=100.0,
+        fwhm_est_deg=0.30, left_ip_idx=92, right_ip_idx=108, width_resolved=True,
+    )
+    corr = SimpleNamespace(
+        g_point=0.07, g_lag=0.33, g_bias_ratio=0.07 / 0.33,
+        is_correlated=True, rho1=0.3, l_corr_steps=2,
+        acf_values=np.array([0.3, 0.1]), acf_lags=np.array([1, 2]),
+        diagnosis_cause="LIKELY_PRE_SMOOTHED_OR_REBINNED",
+    )
+    bg_corrected = SimpleNamespace(
+        g=0.33, correlation=corr, diagnostics={"g": 0.33, "scan_processing_status": "raw"}
+    )
+    cfg = ToolkitConfig(metadata=MetadataConfig(scan_processing_status="raw"))
+    g_eff, g_stage2, g_ratio = resolve_effective_g(bg_corrected, cfg)
+    assert g_eff == pytest.approx(0.33)
+    assert g_stage2 == pytest.approx(0.33)
+    assert g_ratio == pytest.approx(0.07 / 0.33)
+
+    res = fit_profile_groups(
+        x, y, v, np.ones(len(x), dtype=bool), [cand],
+        bg_corrected, _make_strip_res(unmodeled=False),
+        config=cfg, registry=_make_registry_with_q1("PASS"),
+    )
+    assert res.sigma_validated is False
+    assert res.peaks[0].p_value is None
