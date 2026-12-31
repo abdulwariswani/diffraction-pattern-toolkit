@@ -204,6 +204,69 @@ class TestRefactorGeneralizationRequirements:
         g_with_peaks = estimate_g(x, y_low_peaks)
         assert 0.8 <= g_with_peaks <= 1.25
 
+    def test_estimate_g_protects_against_outliers_on_short_scans_and_sparse_masks(self) -> None:
+        rng = np.random.default_rng(7)
+        y39 = rng.poisson(100.0, size=39).astype(float)
+        y39_spike = y39.copy()
+        y39_spike[19] += 10_000.0
+        g_short_spike = estimate_g(np.arange(39, dtype=float), y39_spike)
+        assert 0.5 <= g_short_spike <= 1.5
+
+        y1200 = np.random.default_rng(7).poisson(100.0, size=1200).astype(float)
+        y1200_spike = y1200.copy()
+        y1200_spike[601] += 10_000.0
+        mask4 = np.zeros(1200, dtype=bool)
+        mask4[::4] = True
+        g_mask_clean = estimate_g(np.arange(1200, dtype=float), y1200, mask=mask4)
+        g_mask_spike = estimate_g(np.arange(1200, dtype=float), y1200_spike, mask=mask4)
+        assert g_mask_spike == pytest.approx(g_mask_clean)
+        assert 0.8 <= g_mask_spike <= 1.5
+
+        mask_tiny = np.zeros(1200, dtype=bool)
+        mask_tiny[10:16] = True
+        g_tiny = estimate_g(np.arange(1200, dtype=float), y1200_spike, mask=mask_tiny)
+        assert g_tiny < 5.0
+
+    def test_lag_dispersion_and_background_on_smoothed_decaying_vs_flat_baseline(self) -> None:
+        from xrd_toolkit import estimate_lag_dispersion_g
+
+        rng = np.random.default_rng(11)
+        x = np.linspace(20.0, 80.0, 1200)
+        mean_decay = 800.0 * np.exp(-0.07 * (x - 20.0)) + 50.0
+        mean_flat = np.full_like(x, float(np.mean(mean_decay)))
+        y_dec = np.convolve(
+            np.pad(rng.poisson(mean_decay).astype(float), 1, mode="edge"),
+            np.ones(3) / 3.0,
+            mode="valid",
+        )
+        y_flt = np.convolve(
+            np.pad(rng.poisson(mean_flat).astype(float), 1, mode="edge"),
+            np.ones(3) / 3.0,
+            mode="valid",
+        )
+        mask = np.ones(len(x), dtype=bool)
+
+        g_lag_dec = estimate_lag_dispersion_g(y_dec, mask, 15, background=mean_decay)
+        g_lag_flt = estimate_lag_dispersion_g(y_flt, mask, 15, background=mean_flat)
+        assert g_lag_dec is not None and g_lag_flt is not None
+        assert 0.25 <= g_lag_dec <= 0.45
+        assert abs(g_lag_dec - g_lag_flt) < 0.08
+
+        res_dec = compute_background(
+            x,
+            y_dec,
+            config=BackgroundConfig(method="chebyshev", snip_bias_trials=0),
+            metadata={"scan_processing_status": "smoothed"},
+        )
+        res_flt = compute_background(
+            x,
+            y_flt,
+            config=BackgroundConfig(method="chebyshev", snip_bias_trials=0),
+            metadata={"scan_processing_status": "smoothed"},
+        )
+        assert 0.25 <= res_dec.g <= 0.45
+        assert abs(res_dec.g - res_flt.g) < 0.08
+
     def test_q1_propagates_finite_sample_g_uncertainty_with_scan_length(self) -> None:
         rng = np.random.default_rng(10)
         x_short = np.linspace(20.0, 80.0, 200)

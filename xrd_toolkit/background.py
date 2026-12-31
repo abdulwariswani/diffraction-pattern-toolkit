@@ -147,8 +147,9 @@ def _estimate_g_with_uncertainty(
     Uses the unbiased second-difference moment ratio
     ``sum(d2^2) / sum(y_{i+1} + 4 y_i + y_{i-1})`` (which remains exact at
     very low discrete Poisson counts where MAD/1.4826 breaks down), guarded
-    against Bragg peak outliers when ``mask`` is None, together with a
-    gap-aware MA(2) sandwich estimate of its finite-sample relative uncertainty.
+    against Bragg peak outliers when ``mask`` is None (including short scans),
+    never discards an explicit mask to include excluded outliers, and computes a
+    gap-aware MA(2) sandwich estimate of finite-sample relative uncertainty.
     """
     del x  # signature retained for API compatibility
     y_arr = np.asarray(y, dtype=np.float64)
@@ -158,25 +159,32 @@ def _estimate_g_with_uncertainty(
 
     use = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
 
-    if mask is None and n >= 40:
+    if mask is None and n >= 5:
         d2_all = y_arr[2:] - 2.0 * y_arr[1:-1] + y_arr[:-2]
         den_all = y_arr[2:] + 4.0 * y_arr[1:-1] + y_arr[:-2]
         finite_all = np.isfinite(d2_all) & np.isfinite(den_all)
-        n_blocks = min(25, max(5, (n - 2) // 20))
-        block_size = (n - 2) // n_blocks
-        block_gs: list[float] = []
-        for b in range(n_blocks):
-            s = b * block_size
-            e = s + block_size
-            ok = finite_all[s:e]
-            if np.any(ok):
-                ds = float(np.sum(den_all[s:e][ok]))
-                if ds > 0.0:
-                    block_gs.append(float(np.sum(d2_all[s:e][ok] ** 2)) / ds)
-        g_init = float(np.percentile(block_gs, 40)) if block_gs else 1.0
+        if n >= 40:
+            n_blocks = min(25, max(5, (n - 2) // 20))
+            block_size = (n - 2) // n_blocks
+            block_gs: list[float] = []
+            for b in range(n_blocks):
+                s = b * block_size
+                e = s + block_size
+                ok = finite_all[s:e]
+                if np.any(ok):
+                    ds = float(np.sum(den_all[s:e][ok]))
+                    if ds > 0.0:
+                        block_gs.append(float(np.sum(d2_all[s:e][ok] ** 2)) / ds)
+            g_init = float(np.percentile(block_gs, 40)) if block_gs else 1.0
+        elif np.any(finite_all):
+            z_all = d2_all[finite_all] / np.sqrt(np.maximum(den_all[finite_all], 1.0))
+            mad_init = 1.4826 * float(np.median(np.abs(z_all - np.median(z_all))))
+            g_init = mad_init * mad_init
+        else:
+            g_init = 1.0
         g_init = max(g_init, 1.0)  # preliminary mask floor only — final g_hat is uncapped; bypassed once mask_fixed is built
 
-        win = max(15, min(101, (n // 10) | 1))
+        win = max(5, min(101, (n // 3) | 1)) if n < 40 else max(15, min(101, (n // 10) | 1))
         y_safe = np.where(np.isfinite(y_arr), y_arr, 0.0)
         bg_med = median_filter(y_safe, size=win, mode="nearest")
         bg_mean = uniform_filter1d(y_safe, size=win, mode="nearest")
@@ -193,41 +201,69 @@ def _estimate_g_with_uncertainty(
             6.5 * np.sqrt(g_init * np.maximum(6.0 * bg_scale[1:-1], 1.0))
         )
         peak_pt = binary_dilation(peak_pt, structure=np.ones(5, dtype=bool))
-        if int(np.sum(use & ~peak_pt)) >= 20:
+        min_keep = min(20, max(5, n // 2))
+        if int(np.sum(use & ~peak_pt)) >= min_keep:
             use = use & ~peak_pt
 
-    finite_triples = (
-        np.isfinite(y_arr[:-2]) & np.isfinite(y_arr[1:-1]) & np.isfinite(y_arr[2:])
-    )
+    finite_pts = np.isfinite(y_arr)
+    finite_triples = finite_pts[:-2] & finite_pts[1:-1] & finite_pts[2:]
     triples = use[:-2] & use[1:-1] & use[2:] & finite_triples
-    if int(np.sum(triples)) < 10:
-        triples = finite_triples
     idx = np.flatnonzero(triples)
-    if len(idx) == 0:
-        return 1.0, 1.0
 
-    d2 = y_arr[idx + 2] - 2.0 * y_arr[idx + 1] + y_arr[idx]
-    denom = y_arr[idx + 2] + 4.0 * y_arr[idx + 1] + y_arr[idx]
+    if len(idx) >= 10:
+        d2 = y_arr[idx + 2] - 2.0 * y_arr[idx + 1] + y_arr[idx]
+        denom = y_arr[idx + 2] + 4.0 * y_arr[idx + 1] + y_arr[idx]
+        pos_map = np.full(n - 2, -1, dtype=int)
+        pos_map[idx] = np.arange(len(idx))
+        has_lag_offsets = True
+    else:
+        # Insufficient contiguous retained triples (e.g. fragmented mask or short scan).
+        # Never silently discard an explicit mask to include excluded outliers.
+        kept_idx = np.flatnonzero(use & finite_pts)
+        if mask is None and len(kept_idx) < 10:
+            kept_idx = np.flatnonzero(finite_pts)
+        if len(kept_idx) < 3:
+            return 1.0, 1.0
+        y_k = y_arr[kept_idx]
+        d2 = y_k[2:] - 2.0 * y_k[1:-1] + y_k[:-2]
+        denom = y_k[2:] + 4.0 * y_k[1:-1] + y_k[:-2]
+        gaps = np.diff(kept_idx)
+        med_gap = max(int(np.median(gaps)), 1)
+        even = (gaps[:-1] <= 2 * med_gap) & (gaps[1:] <= 2 * med_gap)
+        if int(np.sum(even)) >= 10:
+            d2 = d2[even]
+            denom = denom[even]
+        if len(d2) < 10:
+            z_k = d2 / np.sqrt(np.maximum(denom, 1.0))
+            mad_k = 1.4826 * float(np.median(np.abs(z_k - np.median(z_k))))
+            return max(mad_k * mad_k, 1e-8), float(math.sqrt(35.0 / (9.0 * max(len(d2), 1))))
+        idx = np.arange(len(d2))
+        pos_map = np.arange(len(d2))
+        has_lag_offsets = False
+
+    n_t = len(d2)
     den_sum = float(np.sum(denom))
-    n_t = len(idx)
     analytic_rel_var = 35.0 / (9.0 * max(n_t, 1))
     if den_sum <= 0.0:
         return 1e-8, float(math.sqrt(analytic_rel_var))
 
     g_hat = max(float(np.sum(d2 * d2)) / den_sum, 1e-8)
     r = d2 * d2 - g_hat * denom
-    pos_map = np.full(n - 2, -1, dtype=int)
-    pos_map[idx] = np.arange(n_t)
     v_sum = float(np.sum(r * r))
-    for lag in (1, 2):
-        has_next = idx + lag < (n - 2)
-        if np.any(has_next):
-            other = pos_map[idx[has_next] + lag]
-            ok = other >= 0
-            if np.any(ok):
-                src = np.flatnonzero(has_next)[ok]
-                dst = other[ok]
-                v_sum += 2.0 * float(np.sum(r[src] * r[dst]))
+    if has_lag_offsets:
+        for lag in (1, 2):
+            has_next = idx + lag < (n - 2)
+            if np.any(has_next):
+                other = pos_map[idx[has_next] + lag]
+                ok = other >= 0
+                if np.any(ok):
+                    src = np.flatnonzero(has_next)[ok]
+                    dst = other[ok]
+                    v_sum += 2.0 * float(np.sum(r[src] * r[dst]))
+    else:
+        for lag in (1, 2):
+            if n_t > lag:
+                v_sum += 2.0 * float(np.sum(r[:-lag] * r[lag:]))
 
     emp_rel_var = (
         v_sum / (den_sum * den_sum * g_hat * g_hat)
@@ -481,28 +517,40 @@ def compute_block_variance_ratios(
 
 
 def _estimate_lag_dispersion_with_uncertainty(
-    y: np.ndarray, mask: np.ndarray, lag_k: int, *, min_pairs: int = 20
+    y: np.ndarray,
+    mask: np.ndarray,
+    lag_k: int,
+    *,
+    min_pairs: int = 20,
+    background: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[float], float]:
-    """Estimate lag-k dispersion ``g_lag`` and its finite-sample relative SD."""
+    """Estimate lag-k dispersion ``g_lag`` and its finite-sample relative SD.
+
+    When ``background`` is supplied, differences are taken on baseline-subtracted
+    counts ``y - background`` while keeping raw counts ``y`` in the denominator
+    so sloped/decaying baselines do not inflate ``g_lag``.
+    """
     values = np.asarray(y, dtype=np.float64)
     use = np.asarray(mask, dtype=bool)
     n = len(values)
     if values.ndim != 1 or use.shape != values.shape or lag_k < 1 or lag_k >= n:
         return None, 0.0
-    valid = (
-        use[:-lag_k]
-        & use[lag_k:]
-        & np.isfinite(values[:-lag_k])
-        & np.isfinite(values[lag_k:])
-    )
+    if background is not None:
+        bg_arr = np.asarray(background, dtype=np.float64)
+        if bg_arr.shape != values.shape:
+            raise ValueError("background and y must have matching 1-D shapes.")
+        net = values - bg_arr
+        finite = np.isfinite(values) & np.isfinite(net)
+    else:
+        net = values
+        finite = np.isfinite(values)
+    valid = use[:-lag_k] & use[lag_k:] & finite[:-lag_k] & finite[lag_k:]
     idx = np.flatnonzero(valid)
     n_p = len(idx)
     if n_p < min_pairs:
         return None, 0.0
-    y0 = values[idx]
-    y1 = values[idx + lag_k]
-    d1 = y1 - y0
-    denom = y1 + y0
+    d1 = net[idx + lag_k] - net[idx]
+    denom = values[idx + lag_k] + values[idx]
     den_sum = float(np.sum(denom))
     analytic_rel_var = 3.0 / max(n_p, 1)
     if den_sum <= 0.0:
@@ -535,11 +583,16 @@ def _estimate_lag_dispersion_with_uncertainty(
 
 
 def estimate_lag_dispersion_g(
-    y: np.ndarray, mask: np.ndarray, lag_k: int, *, min_pairs: int = 20
+    y: np.ndarray,
+    mask: np.ndarray,
+    lag_k: int,
+    *,
+    min_pairs: int = 20,
+    background: Optional[np.ndarray] = None,
 ) -> Optional[float]:
     """Estimate count dispersion from differences separated beyond residual correlation."""
     return _estimate_lag_dispersion_with_uncertainty(
-        y, mask, lag_k, min_pairs=min_pairs
+        y, mask, lag_k, min_pairs=min_pairs, background=background
     )[0]
 
 
@@ -553,6 +606,7 @@ def _correlation_summary(
     cfg: BackgroundConfig,
     is_uniform: bool,
     dx: float,
+    background: Optional[np.ndarray] = None,
 ) -> CorrelationDiagnostics:
     rho1, z_runs, n_adj = lag1_and_runs(mask, residuals[mask])
     n_retained = int(np.sum(mask))
@@ -610,7 +664,11 @@ def _correlation_summary(
     block_ratios = compute_block_variance_ratios(residuals, mask, cfg.block_sizes)
     g_lag = (
         estimate_lag_dispersion_g(
-            y, mask, max(l_corr_steps + 1, 2), min_pairs=cfg.acf_min_pairs
+            y,
+            mask,
+            max(l_corr_steps + 1, 2),
+            min_pairs=cfg.acf_min_pairs,
+            background=background,
         )
         if is_correlated
         else None
@@ -1400,6 +1458,7 @@ def compute_background(
         cfg=cfg,
         is_uniform=is_uniform,
         dx=dx,
+        background=first_fit["background"],
     )
     first_smoothing_biased = (
         first_corr.is_correlated
@@ -1457,6 +1516,7 @@ def compute_background(
         cfg=cfg,
         is_uniform=is_uniform,
         dx=dx,
+        background=first_fit["background"],
     )
     g = g_point
     g_rel_sample = g_rel_sample_pt
@@ -1476,7 +1536,11 @@ def compute_background(
     ):
         lag_k0 = max(mask_corr0.l_corr_steps + 1, 2)
         g_lag0, g_lag_rsd0 = _estimate_lag_dispersion_with_uncertainty(
-            y_arr, mask_fixed, lag_k0, min_pairs=cfg.acf_min_pairs
+            y_arr,
+            mask_fixed,
+            lag_k0,
+            min_pairs=cfg.acf_min_pairs,
+            background=first_fit["background"],
         )
         if g_lag0 is not None and g_lag0 > g_point:
             g = float(g_lag0)
@@ -1657,17 +1721,24 @@ def compute_background(
             cfg=cfg,
             is_uniform=is_uniform,
             dx=dx,
+            background=primary_bg,
         )
         alternative_corrs: list[CorrelationDiagnostics] = []
-        candidate_residuals: list[np.ndarray] = [
-            (y_arr[mask_fixed] - snip_bg[mask_fixed])
-            / np.sqrt(poisson_variance_floor(snip_bg[mask_fixed], g_active))
+        candidate_pairs: list[tuple[np.ndarray, np.ndarray]] = [
+            (
+                (y_arr[mask_fixed] - snip_bg[mask_fixed])
+                / np.sqrt(poisson_variance_floor(snip_bg[mask_fixed], g_active)),
+                snip_bg,
+            )
         ]
         for candidate_fit in fits.values():
-            candidate_residuals.append(
-                np.asarray(candidate_fit["residuals"], dtype=np.float64)
+            candidate_pairs.append(
+                (
+                    np.asarray(candidate_fit["residuals"], dtype=np.float64),
+                    candidate_fit["background"],
+                )
             )
-        for candidate in candidate_residuals:
+        for candidate, candidate_bg in candidate_pairs:
             candidate_full = np.zeros(len(y_arr), dtype=np.float64)
             candidate_full[mask_fixed] = candidate
             alternative_corrs.append(
@@ -1680,6 +1751,7 @@ def compute_background(
                     cfg=cfg,
                     is_uniform=is_uniform,
                     dx=dx,
+                    background=candidate_bg,
                 )
             )
         model_improves_flatness = any(
@@ -1763,7 +1835,11 @@ def compute_background(
     ):
         lag_k_fin = max(primary_corr.l_corr_steps + 1, 2)
         g_lag_fin, g_lag_rsd_fin = _estimate_lag_dispersion_with_uncertainty(
-            y_arr, mask_fixed, lag_k_fin, min_pairs=cfg.acf_min_pairs
+            y_arr,
+            mask_fixed,
+            lag_k_fin,
+            min_pairs=cfg.acf_min_pairs,
+            background=bundle["primary_bg"],
         )
         if g_lag_fin is not None and g_lag_fin > g:
             g = float(g_lag_fin)
