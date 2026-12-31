@@ -9,7 +9,7 @@ from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import pybaselines
 from pybaselines import Baseline
-from scipy.ndimage import binary_dilation
+from scipy.ndimage import binary_dilation, median_filter, uniform_filter1d
 from scipy.signal import find_peaks, peak_widths, savgol_coeffs, savgol_filter
 
 from .config import BackgroundConfig, GateRegistry, Provenance, ProvenanceEntry
@@ -136,6 +136,108 @@ def _is_step_uniform(x: np.ndarray, rtol: float) -> Tuple[bool, float, float]:
 # ---------------------------------------------------------------------------
 
 
+def _estimate_g_with_uncertainty(
+    x: np.ndarray,
+    y: np.ndarray,
+    mask: Optional[np.ndarray] = None,
+) -> Tuple[float, float]:
+    """
+    Estimate point-level dispersion ``g`` and its finite-sample relative SD.
+
+    Uses the unbiased second-difference moment ratio
+    ``sum(d2^2) / sum(y_{i+1} + 4 y_i + y_{i-1})`` (which remains exact at
+    very low discrete Poisson counts where MAD/1.4826 breaks down), guarded
+    against Bragg peak outliers when ``mask`` is None, together with a
+    gap-aware MA(2) sandwich estimate of its finite-sample relative uncertainty.
+    """
+    del x  # signature retained for API compatibility
+    y_arr = np.asarray(y, dtype=np.float64)
+    n = len(y_arr)
+    if n < 3:
+        return 1.0, 1.0
+
+    use = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+
+    if mask is None and n >= 40:
+        d2_all = y_arr[2:] - 2.0 * y_arr[1:-1] + y_arr[:-2]
+        den_all = y_arr[2:] + 4.0 * y_arr[1:-1] + y_arr[:-2]
+        finite_all = np.isfinite(d2_all) & np.isfinite(den_all)
+        n_blocks = min(25, max(5, (n - 2) // 20))
+        block_size = (n - 2) // n_blocks
+        block_gs: list[float] = []
+        for b in range(n_blocks):
+            s = b * block_size
+            e = s + block_size
+            ok = finite_all[s:e]
+            if np.any(ok):
+                ds = float(np.sum(den_all[s:e][ok]))
+                if ds > 0.0:
+                    block_gs.append(float(np.sum(d2_all[s:e][ok] ** 2)) / ds)
+        g_init = float(np.percentile(block_gs, 40)) if block_gs else 1.0
+        g_init = max(g_init, 1.0)  # preliminary mask floor only — final g_hat is uncapped; bypassed once mask_fixed is built
+
+        win = max(15, min(101, (n // 10) | 1))
+        y_safe = np.where(np.isfinite(y_arr), y_arr, 0.0)
+        bg_med = median_filter(y_safe, size=win, mode="nearest")
+        bg_mean = uniform_filter1d(y_safe, size=win, mode="nearest")
+        bg_base = np.maximum(bg_med, np.minimum(bg_mean, bg_med + 2.0 * math.sqrt(g_init)))
+        bg_scale = np.maximum(bg_base, 1.0)
+
+        y_sm3 = uniform_filter1d(y_safe, size=3, mode="nearest")
+        sig_pt = np.sqrt(g_init * bg_scale)
+        sig_sm3 = np.sqrt(g_init * bg_scale / 3.0)
+        peak_pt = ((y_sm3 - bg_base) > 6.5 * np.maximum(sig_sm3, 1.0)) & (
+            (y_safe - bg_base) > 5.0 * sig_pt
+        )
+        peak_pt[1:-1] |= np.abs(np.where(finite_all, d2_all, 0.0)) > (
+            6.5 * np.sqrt(g_init * np.maximum(6.0 * bg_scale[1:-1], 1.0))
+        )
+        peak_pt = binary_dilation(peak_pt, structure=np.ones(5, dtype=bool))
+        if int(np.sum(use & ~peak_pt)) >= 20:
+            use = use & ~peak_pt
+
+    finite_triples = (
+        np.isfinite(y_arr[:-2]) & np.isfinite(y_arr[1:-1]) & np.isfinite(y_arr[2:])
+    )
+    triples = use[:-2] & use[1:-1] & use[2:] & finite_triples
+    if int(np.sum(triples)) < 10:
+        triples = finite_triples
+    idx = np.flatnonzero(triples)
+    if len(idx) == 0:
+        return 1.0, 1.0
+
+    d2 = y_arr[idx + 2] - 2.0 * y_arr[idx + 1] + y_arr[idx]
+    denom = y_arr[idx + 2] + 4.0 * y_arr[idx + 1] + y_arr[idx]
+    den_sum = float(np.sum(denom))
+    n_t = len(idx)
+    analytic_rel_var = 35.0 / (9.0 * max(n_t, 1))
+    if den_sum <= 0.0:
+        return 1e-8, float(math.sqrt(analytic_rel_var))
+
+    g_hat = max(float(np.sum(d2 * d2)) / den_sum, 1e-8)
+    r = d2 * d2 - g_hat * denom
+    pos_map = np.full(n - 2, -1, dtype=int)
+    pos_map[idx] = np.arange(n_t)
+    v_sum = float(np.sum(r * r))
+    for lag in (1, 2):
+        has_next = idx + lag < (n - 2)
+        if np.any(has_next):
+            other = pos_map[idx[has_next] + lag]
+            ok = other >= 0
+            if np.any(ok):
+                src = np.flatnonzero(has_next)[ok]
+                dst = other[ok]
+                v_sum += 2.0 * float(np.sum(r[src] * r[dst]))
+
+    emp_rel_var = (
+        v_sum / (den_sum * den_sum * g_hat * g_hat)
+        if g_hat > 0.0
+        else analytic_rel_var
+    )
+    rel_sd = float(math.sqrt(max(emp_rel_var, 0.5 * analytic_rel_var)))
+    return g_hat, rel_sd
+
+
 def estimate_g(
     x: np.ndarray,
     y: np.ndarray,
@@ -144,32 +246,11 @@ def estimate_g(
     """
     Estimate the robust dispersion factor ``g`` for ``Var(y_i) = g * B_i``.
 
-    Uses standardized second differences over adjacent valid triples:
-        d2_i = y_{i+1} - 2 y_i + y_{i-1}
-        z_i  = d2_i / sqrt(max(y_{i+1} + 4 y_i + y_{i-1}, 1))
-        g    = max((1.4826 * MAD(z))^2, 1e-8)
+    Uses the unbiased second-difference moment ratio over valid triples
+    (with peak-outlier guarding when ``mask`` is None), avoiding the discrete
+    low-count breakdown of Gaussian MAD scaling.
     """
-    del x  # signature retained for API compatibility
-    y_arr = np.asarray(y, dtype=np.float64)
-    n = len(y_arr)
-    if n < 3:
-        return 1.0
-
-    use = np.ones(n, dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
-    triples = use[:-2] & use[1:-1] & use[2:]
-    if int(np.sum(triples)) < 10:
-        triples = np.ones(n - 2, dtype=bool)
-
-    d2 = y_arr[2:][triples] - 2.0 * y_arr[1:-1][triples] + y_arr[:-2][triples]
-    scale = np.sqrt(
-        np.maximum(
-            y_arr[2:][triples] + 4.0 * y_arr[1:-1][triples] + y_arr[:-2][triples],
-            1.0,
-        )
-    )
-    z = d2 / scale
-    mad = 1.4826 * float(np.median(np.abs(z - np.median(z))))
-    return max(mad * mad, 1e-8)
+    return _estimate_g_with_uncertainty(x, y, mask=mask)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -399,22 +480,67 @@ def compute_block_variance_ratios(
     return ratios
 
 
+def _estimate_lag_dispersion_with_uncertainty(
+    y: np.ndarray, mask: np.ndarray, lag_k: int, *, min_pairs: int = 20
+) -> Tuple[Optional[float], float]:
+    """Estimate lag-k dispersion ``g_lag`` and its finite-sample relative SD."""
+    values = np.asarray(y, dtype=np.float64)
+    use = np.asarray(mask, dtype=bool)
+    n = len(values)
+    if values.ndim != 1 or use.shape != values.shape or lag_k < 1 or lag_k >= n:
+        return None, 0.0
+    valid = (
+        use[:-lag_k]
+        & use[lag_k:]
+        & np.isfinite(values[:-lag_k])
+        & np.isfinite(values[lag_k:])
+    )
+    idx = np.flatnonzero(valid)
+    n_p = len(idx)
+    if n_p < min_pairs:
+        return None, 0.0
+    y0 = values[idx]
+    y1 = values[idx + lag_k]
+    d1 = y1 - y0
+    denom = y1 + y0
+    den_sum = float(np.sum(denom))
+    analytic_rel_var = 3.0 / max(n_p, 1)
+    if den_sum <= 0.0:
+        return 1e-8, float(math.sqrt(analytic_rel_var))
+
+    g_lag = max(float(np.sum(d1 * d1)) / den_sum, 1e-8)
+    r = d1 * d1 - g_lag * denom
+    pos_map = np.full(n - lag_k, -1, dtype=int)
+    pos_map[idx] = np.arange(n_p)
+    v_sum = float(np.sum(r * r))
+    max_m = min(2 * lag_k, 20, n - lag_k - 1)
+    for m in range(1, max_m + 1):
+        weight = 1.0 - m / float(max_m + 1)
+        has_next = idx + m < (n - lag_k)
+        if np.any(has_next):
+            other = pos_map[idx[has_next] + m]
+            ok = other >= 0
+            if np.any(ok):
+                src = np.flatnonzero(has_next)[ok]
+                dst = other[ok]
+                v_sum += 2.0 * weight * float(np.sum(r[src] * r[dst]))
+
+    emp_rel_var = (
+        v_sum / (den_sum * den_sum * g_lag * g_lag)
+        if g_lag > 0.0
+        else analytic_rel_var
+    )
+    rel_sd = float(math.sqrt(max(emp_rel_var, 0.5 * analytic_rel_var)))
+    return g_lag, rel_sd
+
+
 def estimate_lag_dispersion_g(
     y: np.ndarray, mask: np.ndarray, lag_k: int, *, min_pairs: int = 20
 ) -> Optional[float]:
     """Estimate count dispersion from differences separated beyond residual correlation."""
-    values = np.asarray(y, dtype=np.float64)
-    use = np.asarray(mask, dtype=bool)
-    if values.ndim != 1 or use.shape != values.shape or lag_k < 1 or lag_k >= len(values):
-        return None
-    valid = use[:-lag_k] & use[lag_k:]
-    if int(np.sum(valid)) < min_pairs:
-        return None
-    y0 = values[:-lag_k][valid]
-    y1 = values[lag_k:][valid]
-    difference = (y1 - y0) / np.sqrt(np.maximum(y1 + y0, 1.0))
-    mad = 1.4826 * float(np.median(np.abs(difference - np.median(difference))))
-    return max(mad * mad, 1e-8)
+    return _estimate_lag_dispersion_with_uncertainty(
+        y, mask, lag_k, min_pairs=min_pairs
+    )[0]
 
 
 def _correlation_summary(
@@ -1254,10 +1380,49 @@ def compute_background(
     # ------------------------------------------------------------------
     # Step 1: Pass-1 rough background, peak mask, Kβ gate, refined g
     # ------------------------------------------------------------------
-    g_prelim = estimate_g(x_arr, y_arr)
+    g_prelim_point, _ = _estimate_g_with_uncertainty(x_arr, y_arr)
     first_mask, first_fit, first_info = first_pass_mask(
-        x_arr, y_arr, g_prelim, cfg, is_uniform=is_uniform
+        x_arr, y_arr, g_prelim_point, cfg, is_uniform=is_uniform
     )
+    sigma_first = np.sqrt(
+        poisson_variance_floor(first_fit["background"][first_mask], g_prelim_point)
+    )
+    first_resid_full = np.zeros(len(y_arr), dtype=np.float64)
+    first_resid_full[first_mask] = (
+        y_arr[first_mask] - first_fit["background"][first_mask]
+    ) / sigma_first
+    first_corr = _correlation_summary(
+        first_resid_full,
+        first_mask,
+        y_arr,
+        g_prelim_point,
+        x=x_arr,
+        cfg=cfg,
+        is_uniform=is_uniform,
+        dx=dx,
+    )
+    first_smoothing_biased = (
+        first_corr.is_correlated
+        and first_corr.l_corr_steps <= 15
+        and first_corr.g_lag is not None
+        and first_corr.g_lag > g_prelim_point
+        and (
+            (
+                first_corr.g_bias_ratio is not None
+                and first_corr.g_bias_ratio < cfg.g_bias_ratio_threshold
+            )
+            or scan_status in {"smoothed", "rebinned"}
+        )
+    )
+    if first_smoothing_biased:
+        assert first_corr.g_lag is not None
+        g_prelim = float(first_corr.g_lag)
+        first_mask, first_fit, first_info = first_pass_mask(
+            x_arr, y_arr, g_prelim, cfg, is_uniform=is_uniform
+        )
+    else:
+        g_prelim = g_prelim_point
+
     peaks, peak_info = detect_and_fit_peaks(
         x_arr, y_arr, first_fit["background"], g_prelim, cfg, is_uniform=is_uniform
     )
@@ -1271,11 +1436,56 @@ def compute_background(
         metadata=metadata,
         provenance=provenance,
     )
-    g = estimate_g(x_arr, y_arr, mask=mask_fixed)
+    g_point, g_rel_sample_pt = _estimate_g_with_uncertainty(
+        x_arr, y_arr, mask=mask_fixed
+    )
     n_mask = int(np.sum(mask_fixed))
 
+    sigma_mask0 = np.sqrt(
+        poisson_variance_floor(first_fit["background"][mask_fixed], g_point)
+    )
+    resid_mask0 = np.zeros(len(y_arr), dtype=np.float64)
+    resid_mask0[mask_fixed] = (
+        y_arr[mask_fixed] - first_fit["background"][mask_fixed]
+    ) / sigma_mask0
+    mask_corr0 = _correlation_summary(
+        resid_mask0,
+        mask_fixed,
+        y_arr,
+        g_point,
+        x=x_arr,
+        cfg=cfg,
+        is_uniform=is_uniform,
+        dx=dx,
+    )
+    g = g_point
+    g_rel_sample = g_rel_sample_pt
+    g_smoothing_corrected = False
+    if (
+        mask_corr0.is_correlated
+        and mask_corr0.l_corr_steps <= 15
+        and mask_corr0.g_lag is not None
+        and mask_corr0.g_lag > g_point
+        and (
+            (
+                mask_corr0.g_bias_ratio is not None
+                and mask_corr0.g_bias_ratio < cfg.g_bias_ratio_threshold
+            )
+            or scan_status in {"smoothed", "rebinned"}
+        )
+    ):
+        lag_k0 = max(mask_corr0.l_corr_steps + 1, 2)
+        g_lag0, g_lag_rsd0 = _estimate_lag_dispersion_with_uncertainty(
+            y_arr, mask_fixed, lag_k0, min_pairs=cfg.acf_min_pairs
+        )
+        if g_lag0 is not None and g_lag0 > g_point:
+            g = float(g_lag0)
+            g_rel_sample = g_lag_rsd0
+            g_smoothing_corrected = True
+
     # ------------------------------------------------------------------
-    # Step 2: Chebyshev candidate fits & AIC order selection
+    # Steps 2-4 helper (runs once in the common case; at most twice if a
+    # higher-order fit exposes short-range smoothing after mask_corr0 had l_corr_steps > 15)
     # ------------------------------------------------------------------
     eligible_orders = [
         int(p)
@@ -1283,71 +1493,6 @@ def compute_background(
         if n_mask >= cfg.points_per_parameter * (int(p) + 1)
     ]
 
-    fits: dict[int, dict[str, Any]] = {}
-    aic_table: list[dict[str, Any]] = []
-    for order in eligible_orders:
-        try:
-            fit = fit_chebyshev_lmfit(x_arr, y_arr, mask_fixed, order, g)
-        except (ValueError, np.linalg.LinAlgError):
-            continue
-        rho, z_runs, n_adj = lag1_and_runs(mask_fixed, fit["residuals"])
-        dof = max(n_mask - order - 1, 1)
-        aic_table.append(
-            {
-                "order": order,
-                "chi2": fit["chi2"],
-                "chi2_red": fit["chi2"] / dof,
-                "aic": fit["chi2"] + 2.0 * (order + 1),
-                "rho1": rho,
-                "z_runs": z_runs,
-                "n_adj": n_adj,
-                "n_points": n_mask,
-            }
-        )
-        fits[order] = fit
-
-    selected_order: Optional[int] = None
-    poly_fit: Optional[dict[str, Any]] = None
-    poly_in_range = False
-    poly_flatness_passed = False
-    poly_range_limits: Optional[Tuple[float, float]] = None
-
-    if cfg.bg_order is not None:
-        if cfg.bg_order not in fits:
-            req = cfg.points_per_parameter * (cfg.bg_order + 1)
-            raise ValueError(
-                f"Requested bg_order={cfg.bg_order} is not eligible for n_mask={n_mask} "
-                f"(requires n_mask >= {req})."
-            )
-        selected_order = cfg.bg_order
-        poly_fit = fits[selected_order]
-    elif aic_table:
-        best_aic = min(row["aic"] for row in aic_table)
-        selected_order = min(
-            int(row["order"])
-            for row in aic_table
-            if (row["aic"] - best_aic) < cfg.aic_tie_delta
-        )
-        poly_fit = fits[selected_order]
-
-    if poly_fit is not None and selected_order is not None:
-        row = next(r for r in aic_table if r["order"] == selected_order)
-        rho_limit = 2.0 / math.sqrt(max(int(row["n_adj"]), 1))
-        rho_ok = math.isfinite(row["rho1"]) and abs(row["rho1"]) < rho_limit
-        runs_ok = math.isfinite(row["z_runs"]) and abs(row["z_runs"]) < cfg.q2_runs_z_limit
-        poly_flatness_passed = bool(rho_ok and runs_ok)
-
-        sigma_poly = np.sqrt(poisson_variance_floor(poly_fit["background"], g))
-        lo = float(np.min(y_arr) - 3.0 * np.median(sigma_poly))
-        hi = float(np.max(y_arr))
-        poly_range_limits = (lo, hi)
-        poly_in_range = bool(
-            np.all((poly_fit["background"] >= lo) & (poly_fit["background"] <= hi))
-        )
-
-    # ------------------------------------------------------------------
-    # Step 3: SNIP baseline (LLS domain) + synthetic tail-bias lookup
-    # ------------------------------------------------------------------
     max_M = max(cfg.snip_min_M, int(cfg.snip_max_M_fraction * len(x_arr)))
     if cfg.snip_half_window is not None:
         M = int(cfg.snip_half_window)
@@ -1359,9 +1504,13 @@ def compute_background(
     M = max(cfg.snip_min_M, min(M, max_M))
 
     level = max(float(np.median(y_arr[mask_fixed])), 1.0)
-    peak_gamma_ref = max((float(p["gamma"]) for p in peaks), default=max(M * dx / 2.0, 2.0 * dx))
-    peak_height_ref = max((float(p["height"]) for p in peaks), default=max(float(np.max(y_arr) - level), 0.0))
-
+    peak_gamma_ref = max(
+        (float(p["gamma"]) for p in peaks), default=max(M * dx / 2.0, 2.0 * dx)
+    )
+    peak_height_ref = max(
+        (float(p["height"]) for p in peaks),
+        default=max(float(np.max(y_arr) - level), 0.0),
+    )
     Ms = sorted(
         {
             max(1, min(int(round(M * frac)), max_M))
@@ -1369,81 +1518,289 @@ def compute_background(
         }
         | {M}
     )
-
     baseline_obj = Baseline(x_data=x_arr)
-    snip_variants: dict[int, np.ndarray] = {}
-    snip_bias_by_M: dict[int, dict[str, Any]] = {}
-    snip_sg_applied = False
-    snip_sg_window: Optional[int] = None
-
-    for mv in Ms:
-        bias_info = calibrate_snip_tail_bias(
-            level,
-            g,
-            mv,
-            len(y_arr),
-            cfg,
-            is_uniform=is_uniform,
-            dx=dx,
-            peak_gamma_deg=peak_gamma_ref,
-            peak_height=peak_height_ref,
-        )
-        raw_snip, sg_flag, sg_win = snip_baseline(
-            y_arr, mv, cfg, is_uniform=is_uniform, baseline=baseline_obj
-        )
-        if mv == M:
-            snip_sg_applied = sg_flag
-            snip_sg_window = sg_win
-        snip_variants[mv] = np.maximum(raw_snip - bias_info["bias"], 0.0)
-        snip_bias_by_M[mv] = bias_info
-
-    snip_bg = snip_variants[M]
-    snip_bias_sd = float(snip_bias_by_M[M]["bias_sd"])
-    snip_var = compute_snip_variance(y_arr, snip_bg, g, snip_bias_sd)
-
-    # ------------------------------------------------------------------
-    # Step 4: Method resolution & Quality Gates Q1 / Q2
-    # ------------------------------------------------------------------
-    if cfg.method == "snip":
-        selected_method = "snip"
-    elif cfg.method == "chebyshev":
-        if poly_fit is None:
-            raise ValueError(
-                f"Chebyshev background requested, but no candidate order in "
-                f"{cfg.candidate_orders} satisfies n_mask ({n_mask}) >= "
-                f"{cfg.points_per_parameter} * (p + 1)."
+    def _fit_models_and_diagnose(g_active: float) -> dict[str, Any]:
+        fits: dict[int, dict[str, Any]] = {}
+        aic_table: list[dict[str, Any]] = []
+        for order in eligible_orders:
+            try:
+                fit = fit_chebyshev_lmfit(x_arr, y_arr, mask_fixed, order, g_active)
+            except (ValueError, np.linalg.LinAlgError):
+                continue
+            rho, z_runs, n_adj = lag1_and_runs(mask_fixed, fit["residuals"])
+            dof_c = max(n_mask - order - 1, 1)
+            aic_table.append(
+                {
+                    "order": order,
+                    "chi2": fit["chi2"],
+                    "chi2_red": fit["chi2"] / dof_c,
+                    "aic": fit["chi2"] + 2.0 * (order + 1),
+                    "rho1": rho,
+                    "z_runs": z_runs,
+                    "n_adj": n_adj,
+                    "n_points": n_mask,
+                }
             )
-        selected_method = "chebyshev"
-    else:
-        if poly_fit is not None and (
-            cfg.bg_order is not None or (poly_in_range and poly_flatness_passed)
-        ):
+            fits[order] = fit
+
+        selected_order: Optional[int] = None
+        poly_fit: Optional[dict[str, Any]] = None
+        poly_in_range = False
+        poly_flatness_passed = False
+        poly_range_limits: Optional[Tuple[float, float]] = None
+
+        if cfg.bg_order is not None:
+            if cfg.bg_order not in fits:
+                req = cfg.points_per_parameter * (cfg.bg_order + 1)
+                raise ValueError(
+                    f"Requested bg_order={cfg.bg_order} is not eligible for n_mask={n_mask} "
+                    f"(requires n_mask >= {req})."
+                )
+            selected_order = cfg.bg_order
+            poly_fit = fits[selected_order]
+        elif aic_table:
+            best_aic = min(row["aic"] for row in aic_table)
+            selected_order = min(
+                int(row["order"])
+                for row in aic_table
+                if (row["aic"] - best_aic) < cfg.aic_tie_delta
+            )
+            poly_fit = fits[selected_order]
+
+        if poly_fit is not None and selected_order is not None:
+            row = next(r for r in aic_table if r["order"] == selected_order)
+            rho_limit_c = 2.0 / math.sqrt(max(int(row["n_adj"]), 1))
+            rho_ok = math.isfinite(row["rho1"]) and abs(row["rho1"]) < rho_limit_c
+            runs_ok = math.isfinite(row["z_runs"]) and abs(row["z_runs"]) < cfg.q2_runs_z_limit
+            poly_flatness_passed = bool(rho_ok and runs_ok)
+
+            sigma_poly = np.sqrt(poisson_variance_floor(poly_fit["background"], g_active))
+            lo = float(np.min(y_arr) - 3.0 * np.median(sigma_poly))
+            hi = float(np.max(y_arr))
+            poly_range_limits = (lo, hi)
+            poly_in_range = bool(
+                np.all((poly_fit["background"] >= lo) & (poly_fit["background"] <= hi))
+            )
+
+        snip_variants: dict[int, np.ndarray] = {}
+        snip_bias_by_M: dict[int, dict[str, Any]] = {}
+        snip_sg_applied = False
+        snip_sg_window: Optional[int] = None
+
+        for mv in Ms:
+            bias_info = calibrate_snip_tail_bias(
+                level,
+                g_active,
+                mv,
+                len(y_arr),
+                cfg,
+                is_uniform=is_uniform,
+                dx=dx,
+                peak_gamma_deg=peak_gamma_ref,
+                peak_height=peak_height_ref,
+            )
+            raw_snip, sg_flag, sg_win = snip_baseline(
+                y_arr, mv, cfg, is_uniform=is_uniform, baseline=baseline_obj
+            )
+            if mv == M:
+                snip_sg_applied = sg_flag
+                snip_sg_window = sg_win
+            snip_variants[mv] = np.maximum(raw_snip - bias_info["bias"], 0.0)
+            snip_bias_by_M[mv] = bias_info
+
+        snip_bg = snip_variants[M]
+        snip_bias_sd = float(snip_bias_by_M[M]["bias_sd"])
+        snip_var = compute_snip_variance(y_arr, snip_bg, g_active, snip_bias_sd)
+
+        if cfg.method == "snip":
+            selected_method = "snip"
+        elif cfg.method == "chebyshev":
+            if poly_fit is None:
+                raise ValueError(
+                    f"Chebyshev background requested, but no candidate order in "
+                    f"{cfg.candidate_orders} satisfies n_mask ({n_mask}) >= "
+                    f"{cfg.points_per_parameter} * (p + 1)."
+                )
             selected_method = "chebyshev"
         else:
-            selected_method = "snip"
+            if poly_fit is not None and (
+                cfg.bg_order is not None or (poly_in_range and poly_flatness_passed)
+            ):
+                selected_method = "chebyshev"
+            else:
+                selected_method = "snip"
 
-    if selected_method == "chebyshev":
-        assert poly_fit is not None
-        primary_bg = poly_fit["background"]
-        primary_var = poly_fit["variance"]
-        p_used = int(selected_order) if selected_order is not None else 0
-        dof = max(n_mask - p_used - 1, 1)
-        residuals_active = poly_fit["residuals"]
-        chi2_active = float(poly_fit["chi2"])
-    else:
-        primary_bg = snip_bg
-        primary_var = snip_var
-        dof = max(n_mask - 1, 1)
-        sigma_active = np.sqrt(poisson_variance_floor(primary_bg[mask_fixed], g))
-        residuals_active = (y_arr[mask_fixed] - primary_bg[mask_fixed]) / sigma_active
-        chi2_active = float(residuals_active @ residuals_active)
+        if selected_method == "chebyshev":
+            assert poly_fit is not None
+            primary_bg = poly_fit["background"]
+            primary_var = poly_fit["variance"]
+            p_used = int(selected_order) if selected_order is not None else 0
+            dof = max(n_mask - p_used - 1, 1)
+            residuals_active = poly_fit["residuals"]
+            chi2_active = float(poly_fit["chi2"])
+        else:
+            primary_bg = snip_bg
+            primary_var = snip_var
+            dof = max(n_mask - 1, 1)
+            sigma_active = np.sqrt(poisson_variance_floor(primary_bg[mask_fixed], g_active))
+            residuals_active = (y_arr[mask_fixed] - primary_bg[mask_fixed]) / sigma_active
+            chi2_active = float(residuals_active @ residuals_active)
+
+        residuals_full = np.zeros(len(y_arr), dtype=np.float64)
+        residuals_full[mask_fixed] = residuals_active
+        primary_corr = _correlation_summary(
+            residuals_full,
+            mask_fixed,
+            y_arr,
+            g_point,
+            x=x_arr,
+            cfg=cfg,
+            is_uniform=is_uniform,
+            dx=dx,
+        )
+        alternative_corrs: list[CorrelationDiagnostics] = []
+        candidate_residuals: list[np.ndarray] = [
+            (y_arr[mask_fixed] - snip_bg[mask_fixed])
+            / np.sqrt(poisson_variance_floor(snip_bg[mask_fixed], g_active))
+        ]
+        for candidate_fit in fits.values():
+            candidate_residuals.append(
+                np.asarray(candidate_fit["residuals"], dtype=np.float64)
+            )
+        for candidate in candidate_residuals:
+            candidate_full = np.zeros(len(y_arr), dtype=np.float64)
+            candidate_full[mask_fixed] = candidate
+            alternative_corrs.append(
+                _correlation_summary(
+                    candidate_full,
+                    mask_fixed,
+                    y_arr,
+                    g_point,
+                    x=x_arr,
+                    cfg=cfg,
+                    is_uniform=is_uniform,
+                    dx=dx,
+                )
+            )
+        model_improves_flatness = any(
+            primary_corr.l_corr_steps - alt.l_corr_steps >= 5
+            or abs(primary_corr.z_runs) - abs(alt.z_runs) >= 2.0
+            for alt in alternative_corrs
+        )
+        max_block_ratio = max(primary_corr.block_var_ratios.values(), default=None)
+        likely_smoothing = (
+            primary_corr.is_correlated
+            and primary_corr.l_corr_steps <= 15
+            and primary_corr.g_bias_ratio is not None
+            and primary_corr.g_bias_ratio < cfg.g_bias_ratio_threshold
+            and not model_improves_flatness
+        )
+        likely_baseline = (
+            primary_corr.is_correlated
+            and (primary_corr.l_corr_steps > 15 or model_improves_flatness)
+            and max_block_ratio is not None
+            and max_block_ratio > 2.5
+            and (
+                primary_corr.g_bias_ratio is None
+                or primary_corr.g_bias_ratio >= cfg.g_bias_ratio_threshold
+            )
+        )
+        if not primary_corr.is_correlated:
+            diagnosis_cause = "NONE_WHITE_NOISE"
+        elif likely_smoothing:
+            diagnosis_cause = "LIKELY_PRE_SMOOTHED_OR_REBINNED"
+        elif likely_baseline:
+            diagnosis_cause = "LIKELY_MISSED_BASELINE_OR_HUMP"
+        else:
+            diagnosis_cause = "INDETERMINATE"
+        primary_corr = CorrelationDiagnostics(
+            **{
+                **primary_corr.__dict__,
+                "diagnosis_cause": diagnosis_cause,
+                "evidence_summary": primary_corr.evidence_summary
+                + f", model_improves_flatness={model_improves_flatness}, max_Rb={max_block_ratio}",
+            }
+        )
+        return {
+            "fits": fits,
+            "aic_table": aic_table,
+            "selected_order": selected_order,
+            "poly_fit": poly_fit,
+            "poly_in_range": poly_in_range,
+            "poly_flatness_passed": poly_flatness_passed,
+            "poly_range_limits": poly_range_limits,
+            "snip_variants": snip_variants,
+            "snip_bias_by_M": snip_bias_by_M,
+            "snip_sg_applied": snip_sg_applied,
+            "snip_sg_window": snip_sg_window,
+            "snip_bg": snip_bg,
+            "snip_var": snip_var,
+            "selected_method": selected_method,
+            "primary_bg": primary_bg,
+            "primary_var": primary_var,
+            "dof": dof,
+            "residuals_active": residuals_active,
+            "chi2_active": chi2_active,
+            "primary_corr": primary_corr,
+            "alternative_corrs": alternative_corrs,
+            "diagnosis_cause": diagnosis_cause,
+            "likely_smoothing": likely_smoothing,
+        }
+
+    bundle = _fit_models_and_diagnose(g)
+    primary_corr = bundle["primary_corr"]
+    # Fallback: runs a second pass only if a higher-order Chebyshev fit exposes
+    # short-range smoothing after pass-1 (order 4) left l_corr_steps > 15 in mask_corr0.
+    if not g_smoothing_corrected and (
+        bundle["likely_smoothing"]
+        or (
+            scan_status in {"smoothed", "rebinned"}
+            and primary_corr.is_correlated
+            and primary_corr.l_corr_steps <= 15
+            and primary_corr.g_lag is not None
+            and primary_corr.g_lag > g
+        )
+    ):
+        lag_k_fin = max(primary_corr.l_corr_steps + 1, 2)
+        g_lag_fin, g_lag_rsd_fin = _estimate_lag_dispersion_with_uncertainty(
+            y_arr, mask_fixed, lag_k_fin, min_pairs=cfg.acf_min_pairs
+        )
+        if g_lag_fin is not None and g_lag_fin > g:
+            g = float(g_lag_fin)
+            g_rel_sample = g_lag_rsd_fin
+            g_smoothing_corrected = True
+            bundle = _fit_models_and_diagnose(g)
+            primary_corr = bundle["primary_corr"]
+
+    fits = bundle["fits"]
+    aic_table = bundle["aic_table"]
+    selected_order = bundle["selected_order"]
+    poly_fit = bundle["poly_fit"]
+    poly_in_range = bundle["poly_in_range"]
+    poly_flatness_passed = bundle["poly_flatness_passed"]
+    poly_range_limits = bundle["poly_range_limits"]
+    snip_variants = bundle["snip_variants"]
+    snip_bias_by_M = bundle["snip_bias_by_M"]
+    snip_sg_applied = bundle["snip_sg_applied"]
+    snip_sg_window = bundle["snip_sg_window"]
+    snip_bg = bundle["snip_bg"]
+    snip_var = bundle["snip_var"]
+    selected_method = bundle["selected_method"]
+    primary_bg = bundle["primary_bg"]
+    primary_var = bundle["primary_var"]
+    dof = bundle["dof"]
+    residuals_active = bundle["residuals_active"]
+    chi2_active = bundle["chi2_active"]
+    alternative_corrs = bundle["alternative_corrs"]
+    diagnosis_cause = bundle["diagnosis_cause"]
 
     y_net = y_arr - primary_bg
 
     # Gate Q1: only validate the dispersion model for explicitly raw scans.
     chi2_red = chi2_active / dof
     stat_dev = math.sqrt(2.0 / dof)
-    combined_dev = math.sqrt(stat_dev * stat_dev + cfg.g_rel_uncertainty * cfg.g_rel_uncertainty)
+    g_rel_eff = math.hypot(g_rel_sample, cfg.g_rel_uncertainty)
+    combined_dev = math.sqrt(stat_dev * stat_dev + g_rel_eff * g_rel_eff)
     q1_limits = (
         1.0 - cfg.q1_sigma_multiplier * combined_dev,
         1.0 + cfg.q1_sigma_multiplier * combined_dev,
@@ -1455,6 +1812,8 @@ def compute_background(
         "chi2_red": chi2_red,
         "expected_range": q1_limits,
         "deviation_stat": stat_dev,
+        "deviation_g_rel": g_rel_eff,
+        "deviation_g_rel_sample": g_rel_sample,
         "deviation_combined": combined_dev,
         "n_points": n_mask,
         "dof": dof,
@@ -1472,7 +1831,7 @@ def compute_background(
         f"[{q1_limits[0]:.3f}, {q1_limits[1]:.3f}]" if q1_passed is not None else "requires raw scan",
         q1_passed,
         f"method={selected_method}, n_mask={n_mask}, dof={dof}, g={g:.4g}, "
-        f"scan_processing_status={scan_status}",
+        f"g_rel_uncertainty={g_rel_eff:.4g}, scan_processing_status={scan_status}",
         halt_on_fail=cfg.halt_on_gate_failure,
     )
 
@@ -1482,67 +1841,6 @@ def compute_background(
     q2_rho_ok = math.isfinite(rho1) and abs(rho1) < rho_limit
     q2_runs_ok = math.isfinite(z_runs) and abs(z_runs) < cfg.q2_runs_z_limit
     q2_passed = bool(q2_rho_ok and q2_runs_ok)
-    residuals_full = np.zeros(len(y_arr), dtype=np.float64)
-    residuals_full[mask_fixed] = residuals_active
-    primary_corr = _correlation_summary(
-        residuals_full, mask_fixed, y_arr, g,
-        x=x_arr, cfg=cfg, is_uniform=is_uniform, dx=dx,
-    )
-    alternative_corrs: list[CorrelationDiagnostics] = []
-    candidate_residuals: list[np.ndarray] = []
-    candidate_residuals.append((y_arr[mask_fixed] - snip_bg[mask_fixed]) / np.sqrt(
-        poisson_variance_floor(snip_bg[mask_fixed], g)
-    ))
-    for candidate_fit in fits.values():
-        candidate_residuals.append(np.asarray(candidate_fit["residuals"], dtype=np.float64))
-    for candidate in candidate_residuals:
-        candidate_full = np.zeros(len(y_arr), dtype=np.float64)
-        candidate_full[mask_fixed] = candidate
-        alternative_corrs.append(
-            _correlation_summary(
-                candidate_full, mask_fixed, y_arr, g,
-                x=x_arr, cfg=cfg, is_uniform=is_uniform, dx=dx,
-            )
-        )
-    model_improves_flatness = any(
-        primary_corr.l_corr_steps - alt.l_corr_steps >= 5
-        or abs(primary_corr.z_runs) - abs(alt.z_runs) >= 2.0
-        for alt in alternative_corrs
-    )
-    max_block_ratio = max(primary_corr.block_var_ratios.values(), default=None)
-    likely_smoothing = (
-        primary_corr.is_correlated
-        and primary_corr.l_corr_steps <= 15
-        and primary_corr.g_bias_ratio is not None
-        and primary_corr.g_bias_ratio < cfg.g_bias_ratio_threshold
-        and not model_improves_flatness
-    )
-    likely_baseline = (
-        primary_corr.is_correlated
-        and (primary_corr.l_corr_steps > 15 or model_improves_flatness)
-        and max_block_ratio is not None
-        and max_block_ratio > 2.5
-        and (
-            primary_corr.g_bias_ratio is None
-            or primary_corr.g_bias_ratio >= cfg.g_bias_ratio_threshold
-        )
-    )
-    if not primary_corr.is_correlated:
-        diagnosis_cause = "NONE_WHITE_NOISE"
-    elif likely_smoothing:
-        diagnosis_cause = "LIKELY_PRE_SMOOTHED_OR_REBINNED"
-    elif likely_baseline:
-        diagnosis_cause = "LIKELY_MISSED_BASELINE_OR_HUMP"
-    else:
-        diagnosis_cause = "INDETERMINATE"
-    primary_corr = CorrelationDiagnostics(
-        **{
-            **primary_corr.__dict__,
-            "diagnosis_cause": diagnosis_cause,
-            "evidence_summary": primary_corr.evidence_summary
-            + f", model_improves_flatness={model_improves_flatness}, max_Rb={max_block_ratio}",
-        }
-    )
 
     q2 = {
         "rho1": rho1,
@@ -1587,7 +1885,13 @@ def compute_background(
         "selected_method": selected_method,
         "requested_method": cfg.method,
         "g_prelim": g_prelim,
+        "g_prelim_point": g_prelim_point,
+        "g_point": g_point,
+        "g_lag": primary_corr.g_lag,
         "g": g,
+        "g_rel_uncertainty": g_rel_eff,
+        "g_rel_sample_uncertainty": g_rel_sample,
+        "g_smoothing_corrected": g_smoothing_corrected,
         "step_uniform": is_uniform,
         "step_rel_dev": step_rel_dev,
         "first_pass": first_info,

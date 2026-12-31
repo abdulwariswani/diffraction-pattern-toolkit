@@ -293,9 +293,15 @@ def group_overlapping_candidates(
 def resolve_effective_g(
     bg_result: Any, config: Optional[Any] = None
 ) -> tuple[float, float, Optional[float]]:
-    """Return ``(g_eff, g_point, g_ratio)`` guarding against pre-smoothing bias."""
-    g_point = max(float(getattr(bg_result, "g", 1.0)), 1e-12)
+    """Return ``(g_eff, g_stage2, g_ratio)`` guarding against pre-smoothing bias."""
+    g_stage2 = max(float(getattr(bg_result, "g", 1.0)), 1e-12)
     corr = _correlation_result(bg_result)
+    g_point_val = _corr_value(corr, "g_point")
+    g_point = (
+        float(g_point_val)
+        if g_point_val is not None and math.isfinite(float(g_point_val))
+        else g_stage2
+    )
     g_lag_val = _corr_value(corr, "g_lag")
     g_lag = (
         float(g_lag_val)
@@ -311,8 +317,8 @@ def resolve_effective_g(
         or cause == "LIKELY_PRE_SMOOTHED_OR_REBINNED"
         or (g_ratio is not None and g_ratio < ratio_thresh)
     )
-    g_eff = max(g_point, g_lag or 0.0) if smoothing_biased else g_point
-    return g_eff, g_point, g_ratio
+    g_eff = max(g_stage2, g_lag or 0.0) if smoothing_biased else g_stage2
+    return g_eff, g_stage2, g_ratio
 
 
 def compute_group_sigma_w(

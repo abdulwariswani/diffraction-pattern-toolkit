@@ -310,6 +310,8 @@ class BackgroundConfig(SubConfig):
             raise ValueError("acf_min_pairs must be >= 2.")
         if any(int(size) < 2 for size in self.block_sizes):
             raise ValueError("block_sizes must contain integers >= 2.")
+        if not math.isfinite(self.g_rel_uncertainty) or self.g_rel_uncertainty < 0.0:
+            raise ValueError("g_rel_uncertainty must be finite and >= 0.")
         if not (0.0 < self.g_bias_ratio_threshold <= 1.0):
             raise ValueError("g_bias_ratio_threshold must be in (0, 1].")
         if self.gls_mode not in {"auto", "always", "off"}:
