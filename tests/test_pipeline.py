@@ -480,7 +480,7 @@ def test_single_default_tube_none_opts_out_of_both_stripping_and_geometry(tmp_pa
     [
         ("# Radiation: Cu Kβ", None, "none"),
         ("# Radiation: CuKb", None, "none"),
-        ("# K-alpha2: 1.79285", None, "assumed_cu_default"),
+        ("# K-alpha2: 1.79285", None, "none"),
         ("# Wavelength: 1.540593", None, "parsed"),
         (None, 1.540593, "explicit"),
     ],

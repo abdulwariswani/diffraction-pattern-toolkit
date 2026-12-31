@@ -22,6 +22,7 @@ from .constants import (
     LAB6_SRM_660C_A_ANGSTROM,
     TUBE_WAVELENGTHS_ANGSTROM,
     poisson_variance_floor,
+    radiation_indicates_kalpha2_removal,
     radiation_matches_tube,
 )
 
@@ -29,8 +30,8 @@ R_KA = CU_KALPHA_RATIO
 RHO_KA = DEFAULT_KALPHA2_INTENSITY_RATIO
 LAMBDA_KBETA1 = CU_KBETA1_WAVELENGTH_ANGSTROM
 A_LAB6 = LAB6_SRM_660C_A_ANGSTROM
- 
- 
+
+
 @dataclass
 class StripResult:
     I1: np.ndarray
@@ -185,7 +186,7 @@ def strip_kalpha2(
         or stripped_yes
         or mono_yes
         or "monochromatic" in radiation_description
-        or "already stripped" in radiation_description
+        or radiation_indicates_kalpha2_removal(radiation_description)
     )
     explicit_presence = status in present_statuses or present_yes
 

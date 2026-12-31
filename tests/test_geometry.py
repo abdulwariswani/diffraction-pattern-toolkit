@@ -86,6 +86,56 @@ def test_wavelength_resolution_priority() -> None:
     assert resolve_wavelength_angstrom(explicit_cfg, parsed_dict) == (0.70930, "explicit")
 
 
+@pytest.mark.parametrize(
+    "label",
+    ["Cu Kα2", "CuKa2", "Cu K alpha 2", "Mo Kα2"],
+)
+def test_kalpha2_specific_labels_do_not_receive_cu_default_wavelength(label: str) -> None:
+    fit_res = _mock_fit_result()
+    reg = GateRegistry(verbose=False)
+    res = compute_geometry(
+        fit_res,
+        config=ToolkitConfig(),
+        parsed_metadata={"radiation": label},
+        registry=reg,
+    )
+    assert res.d_computed is False
+    assert res.wavelength_angstrom is None
+    assert res.wavelength_source == "none"
+    assert "WAVELENGTH_MISSING_D_SKIPPED" in res.warnings
+    assert all(p.d_spacing_angstrom is None for p in res.peaks)
+
+
+@pytest.mark.parametrize(
+    ("primary_key", "secondary_key"),
+    [("k_alpha1_angstrom", "k_alpha2_angstrom"), ("lambda_kalpha1", "lambda_kalpha2")],
+)
+def test_lone_kalpha2_wavelength_metadata_blocks_cu_default(
+    primary_key: str, secondary_key: str
+) -> None:
+    fit_res = _mock_fit_result()
+    reg = GateRegistry(verbose=False)
+    res = compute_geometry(
+        fit_res,
+        config=ToolkitConfig(),
+        parsed_metadata={secondary_key: 1.79285},
+        registry=reg,
+    )
+    assert res.wavelength_angstrom is None
+    assert res.wavelength_source == "none"
+    assert res.d_computed is False
+
+    # A parsed primary (K-alpha1) wavelength still takes precedence over K-alpha2.
+    res2 = compute_geometry(
+        fit_res,
+        config=ToolkitConfig(),
+        parsed_metadata={primary_key: 1.78897, secondary_key: 1.79285},
+        registry=GateRegistry(verbose=False),
+    )
+    assert res2.wavelength_angstrom == pytest.approx(1.78897)
+    assert res2.wavelength_source == "parsed"
+
+
 def test_goniometer_radius_precedence() -> None:
     assert resolve_goniometer_radius_mm(ToolkitConfig(), None) == (240.0, "assumed_fallback")
     assert resolve_goniometer_radius_mm(
@@ -181,7 +231,7 @@ def _microstructure_inputs(fwhms=(0.30, 0.34, 0.40)):
 
 def test_compute_scherrer_or_wh_returns_microstructure() -> None:
     fit, geometry, calibration = _microstructure_inputs()
-    result = compute_scherrer_or_wh(fit, geometry, calibration)
+    result = compute_scherrer_or_wh(fit, geometry, calibration, all_peaks=True)
 
     assert result.computed is True
     assert len(result.peaks) == 3
@@ -194,14 +244,14 @@ def test_compute_scherrer_or_wh_returns_microstructure() -> None:
 def test_compute_scherrer_or_wh_skips_with_none_caglioti() -> None:
     fit, geometry, calibration = _microstructure_inputs()
     calibration.caglioti_model = "NONE"
-    result = compute_scherrer_or_wh(fit, geometry, calibration)
+    result = compute_scherrer_or_wh(fit, geometry, calibration, all_peaks=True)
     assert result.computed is False
     assert result.warnings == ("MICROSTRUCTURE_SKIPPED_NO_CAGLIOTI_CALIBRATION",)
 
 
 def test_compute_scherrer_or_wh_excludes_instrument_limited_peaks() -> None:
     fit, geometry, calibration = _microstructure_inputs((0.05, 0.30, 0.35))
-    result = compute_scherrer_or_wh(fit, geometry, calibration)
+    result = compute_scherrer_or_wh(fit, geometry, calibration, all_peaks=True)
     assert result.peaks[0].excluded_from_wh is True
     assert result.peaks[0].d_scherrer_nm is None
     assert result.n_broadened_peaks == 2
@@ -210,7 +260,7 @@ def test_compute_scherrer_or_wh_excludes_instrument_limited_peaks() -> None:
 
 def test_compute_scherrer_or_wh_wh_edge_cases() -> None:
     fit, geometry, calibration = _microstructure_inputs((0.3, 0.34))
-    exact = compute_scherrer_or_wh(fit, geometry, calibration)
+    exact = compute_scherrer_or_wh(fit, geometry, calibration, all_peaks=True)
     assert exact.n_broadened_peaks == 2
     assert exact.wh_r_squared is None
     assert "WH_EXACT_2_POINT_FIT" in exact.warnings
@@ -225,18 +275,18 @@ def test_compute_scherrer_or_wh_wh_edge_cases() -> None:
         for i in range(3)
     )
     fit, geometry, calibration = _microstructure_inputs(fwhms_flat_y)
-    flat = compute_scherrer_or_wh(fit, geometry, calibration)
+    flat = compute_scherrer_or_wh(fit, geometry, calibration, all_peaks=True)
     assert flat.wh_r_squared is None
 
     # NaN/Inf observations and instrumental values are excluded rather than propagated.
     fit, geometry, calibration = _microstructure_inputs((0.30, float("nan"), 0.40))
-    nonfinite = compute_scherrer_or_wh(fit, geometry, calibration)
+    nonfinite = compute_scherrer_or_wh(fit, geometry, calibration, all_peaks=True)
     assert nonfinite.peaks[1].excluded_from_wh is True
     assert nonfinite.n_broadened_peaks == 2
     assert all(math.isfinite(pk.beta_sample_deg) for pk in nonfinite.peaks)
 
 
-@pytest.mark.parametrize("label", ["Cu", "CuKa", "Cu-Ka", "Cu_Ka", "CuKα", "Copper"])
+@pytest.mark.parametrize("label", ["Cu", "CuKa", "Cu-Ka", "Cu_Ka", "CuKα", "Copper", "Cu Kα1", "CuKa1"])
 def test_cu_radiation_spellings_receive_cu_default_wavelength(label: str) -> None:
     lam, src = resolve_wavelength_angstrom(ToolkitConfig(), {"radiation": label})
     assert lam == pytest.approx(1.540593)
@@ -276,3 +326,144 @@ def test_cu_labels_still_allow_wavelength_fallback(radiation: str) -> None:
         pytest.approx(1.540593),
         "assumed_cu_default",
     )
+
+
+def test_compute_scherrer_or_wh_requires_phase_or_all_peaks() -> None:
+    fit, geometry, calibration = _microstructure_inputs()
+    with pytest.raises(ValueError, match="phase_targets_deg"):
+        compute_scherrer_or_wh(fit, geometry, calibration)
+    # Library-side mutual exclusion must match the CLI contract.
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        compute_scherrer_or_wh(
+            fit, geometry, calibration, phase_targets_deg=[30.0], all_peaks=True
+        )
+
+
+def test_phase_filtering_excludes_impurity_peaks_from_wh_and_scherrer() -> None:
+    fit, geometry, calibration = _microstructure_inputs()  # peaks at 30, 42, 54 deg
+    result = compute_scherrer_or_wh(
+        fit, geometry, calibration, phase_targets_deg=[30.0, 54.0]
+    )
+
+    assert result.computed is True
+    assert result.phase_targets_deg == (30.0, 54.0)
+    assert result.phase_tol_deg == pytest.approx(0.25)
+    assert result.all_peaks is False
+    assert result.n_phase_matched == 2
+    assert result.n_phase_excluded == 1
+    assert result.n_broadened_peaks == 2
+    assert result.unmatched_targets_deg == ()
+
+    by_id = {p.peak_id: p for p in result.peaks}
+    assert by_id[0].in_phase is True and by_id[0].phase_target_deg == 30.0
+    assert by_id[2].in_phase is True and by_id[2].phase_target_deg == 54.0
+    impurity = by_id[1]
+    assert impurity.in_phase is False
+    assert impurity.excluded_from_wh is True
+    assert impurity.d_scherrer_nm is None
+    assert impurity.phase_target_deg is None
+
+    # The excluded impurity peak must not bias W-H: identical to fitting only the matched peaks.
+    sub_fit = SimpleNamespace(peaks=(fit.peaks[0], fit.peaks[2]))
+    sub_geom = SimpleNamespace(
+        wavelength_angstrom=geometry.wavelength_angstrom,
+        peaks=(geometry.peaks[0], geometry.peaks[2]),
+    )
+    sub = compute_scherrer_or_wh(sub_fit, sub_geom, calibration, all_peaks=True)
+    assert result.wh_microstrain == pytest.approx(sub.wh_microstrain)
+    assert result.wh_d_nm == pytest.approx(sub.wh_d_nm)
+
+
+def test_phase_matching_uses_zero_shift_corrected_angles_and_near_miss_warning() -> None:
+    fit = SimpleNamespace(
+        peaks=tuple(SimpleNamespace(fwhm_deg=0.30) for _ in range(4))
+    )
+    geometry = SimpleNamespace(
+        wavelength_angstrom=1.540593,
+        peaks=(
+            # Observed angle far away, but zero-shift-corrected angle matches the target.
+            SimpleNamespace(two_theta_obs_deg=50.0, two_theta_corr_deg=38.47),
+            SimpleNamespace(two_theta_corr_deg=44.70),
+            SimpleNamespace(two_theta_corr_deg=60.0),  # distant: no near-miss warning trigger alone
+            # |38.90 - 38.47| = 0.43 in (tol, 2*tol]: near miss, excluded.
+            SimpleNamespace(two_theta_corr_deg=38.90),
+        ),
+    )
+    calibration = SimpleNamespace(
+        calibrated=True,
+        caglioti_model="3_param_UVW",
+        predict_H_inst=lambda angle: 0.10,
+    )
+    result = compute_scherrer_or_wh(
+        fit, geometry, calibration, phase_targets_deg=[38.47, 44.70]
+    )
+
+    assert result.n_phase_matched == 2
+    assert result.n_phase_excluded == 2
+    by_id = {p.peak_id: p for p in result.peaks}
+    assert by_id[0].in_phase is True
+    assert by_id[0].phase_target_deg == pytest.approx(38.47)
+    assert by_id[0].phase_residual_deg == pytest.approx(0.0, abs=1e-9)
+    assert by_id[3].in_phase is False
+    assert "PHASE_NEAR_MISS_PEAK_EXCLUDED" in result.warnings
+    assert "PHASE_TARGET_NOT_FOUND" not in result.warnings
+
+
+def test_phase_matching_zero_matches_and_outside_scan_range_warnings() -> None:
+    fit, geometry, calibration = _microstructure_inputs()  # peaks at 30, 42, 54 deg
+    result = compute_scherrer_or_wh(
+        fit,
+        geometry,
+        calibration,
+        phase_targets_deg=[10.0, 15.0],
+        scan_range_deg=(20.0, 60.0),
+    )
+
+    assert result.n_phase_matched == 0
+    assert result.n_phase_excluded == 3
+    assert result.unmatched_targets_deg == (10.0, 15.0)
+    assert "PHASE_TARGETS_OUTSIDE_SCAN_RANGE" in result.warnings
+    assert "PHASE_WAVELENGTH_OR_ASSIGNMENT_MISMATCH" in result.warnings
+    assert "PHASE_TARGET_NOT_FOUND" in result.warnings
+    # Out-of-phase peaks must not masquerade as instrument-limited peaks.
+    assert "INSTRUMENT_LIMITED_PEAKS_EXCLUDED" not in result.warnings
+    assert all(p.in_phase is False and p.excluded_from_wh for p in result.peaks)
+
+
+def test_phase_targets_validation_rejects_bad_inputs() -> None:
+    fit, geometry, calibration = _microstructure_inputs()
+    bad_inputs = (
+        [],
+        "30.0",
+        30.0,
+        [float("nan")],
+        [float("inf")],
+        [0.0],
+        [-5.0],
+        [180.0],
+        [200.0],
+        ["abc"],
+        [True],
+        [None],
+        [30.0, 30.0],
+        [30.0, 30.0 + 5e-10],
+    )
+    for bad in bad_inputs:
+        with pytest.raises(ValueError):
+            compute_scherrer_or_wh(fit, geometry, calibration, phase_targets_deg=bad)
+
+    # Unsorted user input is accepted and sorted internally.
+    result = compute_scherrer_or_wh(
+        fit, geometry, calibration, phase_targets_deg=[54.0, 30.0]
+    )
+    assert result.phase_targets_deg == (30.0, 54.0)
+
+
+def test_phase_tol_validation_rejects_nonpositive_or_nonfinite() -> None:
+    fit, geometry, calibration = _microstructure_inputs()
+    for bad in (0.0, -0.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            compute_scherrer_or_wh(
+                fit, geometry, calibration,
+                phase_targets_deg=[30.0], phase_tol_deg=bad,
+            )
