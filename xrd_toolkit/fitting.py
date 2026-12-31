@@ -294,7 +294,7 @@ def resolve_effective_g(
     bg_result: Any, config: Optional[Any] = None
 ) -> tuple[float, float, Optional[float]]:
     """Return ``(g_eff, g_stage2, g_ratio)`` guarding against pre-smoothing bias."""
-    g_stage2 = max(float(getattr(bg_result, "g", 1.0)), 1e-12)
+    g_stage2 = max(float(getattr(bg_result, "g", 1.0)), 1e-30)
     corr = _correlation_result(bg_result)
     g_point_val = _corr_value(corr, "g_point")
     g_point = (
@@ -324,8 +324,8 @@ def resolve_effective_g(
 def compute_group_sigma_w(
     V1_win: np.ndarray, g_eff: float, g_point: float
 ) -> np.ndarray:
-    scale = g_eff / max(g_point, 1e-12)
-    return np.sqrt(np.maximum(np.asarray(V1_win, dtype=float) * scale, 1e-12))
+    scale = g_eff / max(g_point, 1e-30)
+    return np.sqrt(np.maximum(np.asarray(V1_win, dtype=float) * scale, 1e-30))
 
 
 def _lookup_acf_matrix(delta_ab: np.ndarray, corr_diag: Any) -> tuple[np.ndarray, int]:
@@ -662,7 +662,7 @@ def _build_initial_and_bounds(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     xw, yw = group.x_win, group.y_win
     n_peaks = len(group.candidates)
-    scale = max(float(np.max(np.abs(yw))), 1.0)
+    scale = max(float(np.max(np.abs(yw))), 1e-12)
     positions = np.array([_cand_pos(c) for c in group.candidates], dtype=float)
     local_floor = max(2.0 * dx, float(np.finfo(float).eps))
 
@@ -694,8 +694,8 @@ def _build_initial_and_bounds(
 
         near = np.abs(xw - pos) <= max(_cand_fwhm(cand), 2.0 * dx)
         top = float(np.max(yw[near])) if np.any(near) else float(np.max(yw))
-        height0 = max(top - base_icpt, 1.0)
-        h_upper = max(20.0 * scale, 1e4)
+        height0 = max(top - base_icpt, 1e-6 * scale)
+        h_upper = max(20.0 * scale, 1e-6)
 
         initial.extend(
             [

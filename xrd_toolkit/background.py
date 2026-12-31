@@ -13,7 +13,7 @@ from scipy.ndimage import binary_dilation, median_filter, uniform_filter1d
 from scipy.signal import find_peaks, peak_widths, savgol_coeffs, savgol_filter
 
 from .config import BackgroundConfig, GateRegistry, Provenance, ProvenanceEntry
-from .constants import poisson_variance_floor
+from .constants import poisson_variance_floor, resolve_intensity_floor
 from .ingestion import ScanData
 from .preprocessing import PreprocessedScan
 
@@ -177,28 +177,33 @@ def _estimate_g_with_uncertainty(
                         block_gs.append(float(np.sum(d2_all[s:e][ok] ** 2)) / ds)
             g_init = float(np.percentile(block_gs, 40)) if block_gs else 1.0
         elif np.any(finite_all):
-            z_all = d2_all[finite_all] / np.sqrt(np.maximum(den_all[finite_all], 1.0))
+            den_fin = den_all[finite_all]
+            tiny_den = max(1e-30, 1e-18 * float(np.max(den_fin)))
+            z_all = np.where(den_fin > tiny_den, d2_all[finite_all] / np.sqrt(np.maximum(den_fin, tiny_den)), 0.0)
             mad_init = 1.4826 * float(np.median(np.abs(z_all - np.median(z_all))))
             g_init = mad_init * mad_init
         else:
             g_init = 1.0
-        g_init = max(g_init, 1.0)  # preliminary mask floor only — final g_hat is uncapped; bypassed once mask_fixed is built
+        y_safe = np.where(np.isfinite(y_arr), y_arr, 0.0)
+        y_max_safe = float(np.max(y_safe)) if y_safe.size else 0.0
+        is_int_counts = y_max_safe >= 1.0 and bool(np.allclose(y_safe, np.rint(y_safe), atol=1e-9, rtol=0.0))
+        g_floor = 1.0 if is_int_counts else resolve_intensity_floor(y_safe, g_init)
+        g_init = max(g_init, g_floor)  # preliminary mask floor only — final g_hat is uncapped; bypassed once mask_fixed is built
 
         win = max(5, min(101, (n // 3) | 1)) if n < 40 else max(15, min(101, (n // 10) | 1))
-        y_safe = np.where(np.isfinite(y_arr), y_arr, 0.0)
         bg_med = median_filter(y_safe, size=win, mode="nearest")
         bg_mean = uniform_filter1d(y_safe, size=win, mode="nearest")
-        bg_base = np.maximum(bg_med, np.minimum(bg_mean, bg_med + 2.0 * math.sqrt(g_init)))
-        bg_scale = np.maximum(bg_base, 1.0)
+        bg_base = np.maximum(bg_med, np.minimum(bg_mean, bg_med + 2.0 * math.sqrt(g_init * max(float(np.median(bg_med)), g_floor))))
+        bg_scale = np.maximum(bg_base, g_floor)
 
         y_sm3 = uniform_filter1d(y_safe, size=3, mode="nearest")
         sig_pt = np.sqrt(g_init * bg_scale)
         sig_sm3 = np.sqrt(g_init * bg_scale / 3.0)
-        peak_pt = ((y_sm3 - bg_base) > 6.5 * np.maximum(sig_sm3, 1.0)) & (
+        peak_pt = ((y_sm3 - bg_base) > 6.5 * np.maximum(sig_sm3, g_floor)) & (
             (y_safe - bg_base) > 5.0 * sig_pt
         )
         peak_pt[1:-1] |= np.abs(np.where(finite_all, d2_all, 0.0)) > (
-            6.5 * np.sqrt(g_init * np.maximum(6.0 * bg_scale[1:-1], 1.0))
+            6.5 * np.sqrt(g_init * np.maximum(6.0 * bg_scale[1:-1], g_floor * g_floor))
         )
         peak_pt = binary_dilation(peak_pt, structure=np.ones(5, dtype=bool))
         min_keep = min(20, max(5, n // 2))
@@ -234,9 +239,10 @@ def _estimate_g_with_uncertainty(
             d2 = d2[even]
             denom = denom[even]
         if len(d2) < 10:
-            z_k = d2 / np.sqrt(np.maximum(denom, 1.0))
+            tiny_k = max(1e-30, 1e-18 * float(np.max(denom))) if denom.size else 1e-30
+            z_k = np.where(denom > tiny_k, d2 / np.sqrt(np.maximum(denom, tiny_k)), 0.0)
             mad_k = 1.4826 * float(np.median(np.abs(z_k - np.median(z_k))))
-            return max(mad_k * mad_k, 1e-8), float(math.sqrt(35.0 / (9.0 * max(len(d2), 1))))
+            return max(mad_k * mad_k, 1e-30), float(math.sqrt(35.0 / (9.0 * max(len(d2), 1))))
         idx = np.arange(len(d2))
         pos_map = np.arange(len(d2))
         has_lag_offsets = False
@@ -245,9 +251,9 @@ def _estimate_g_with_uncertainty(
     den_sum = float(np.sum(denom))
     analytic_rel_var = 35.0 / (9.0 * max(n_t, 1))
     if den_sum <= 0.0:
-        return 1e-8, float(math.sqrt(analytic_rel_var))
+        return 1e-30, float(math.sqrt(analytic_rel_var))
 
-    g_hat = max(float(np.sum(d2 * d2)) / den_sum, 1e-8)
+    g_hat = max(float(np.sum(d2 * d2)) / den_sum, 1e-30)
     r = d2 * d2 - g_hat * denom
     v_sum = float(np.sum(r * r))
     if has_lag_offsets:
@@ -337,16 +343,17 @@ def fit_chebyshev_lmfit(
     for k, val in enumerate(init_coeffs):
         params.add(f"c{k}", value=float(val))
 
+    floor = resolve_intensity_floor(y_arr, g)
     current = np.maximum(
         np.asarray(model_weights if model_weights is not None else y_arr, dtype=np.float64),
-        1.0,
+        floor,
     )
 
     coeff_names = [f"c{k}" for k in range(order + 1)]
     result = None
 
     for _ in range(2):
-        sigma_fit = np.sqrt(poisson_variance_floor(current[mask_arr], g))
+        sigma_fit = np.sqrt(poisson_variance_floor(current[mask_arr], g, floor=floor))
         weights_fit = 1.0 / sigma_fit
 
         def _residual(p: Any) -> np.ndarray:
@@ -359,7 +366,7 @@ def fit_chebyshev_lmfit(
         fitted_coeffs = np.array(
             [params[name].value for name in coeff_names], dtype=np.float64
         )
-        current = np.maximum(basis @ fitted_coeffs, 1.0)
+        current = np.maximum(basis @ fitted_coeffs, floor)
 
     assert result is not None
     final_coeffs = np.array(
@@ -377,7 +384,7 @@ def fit_chebyshev_lmfit(
         np.einsum("ij,jk,ik->i", basis, covariance, basis),
         0.0,
     )
-    sigma_bg = np.sqrt(poisson_variance_floor(background[mask_arr], g))
+    sigma_bg = np.sqrt(poisson_variance_floor(background[mask_arr], g, floor=floor))
     residual = (y_fit - background[mask_arr]) / sigma_bg
     chi2 = float(residual @ residual)
 
@@ -554,9 +561,9 @@ def _estimate_lag_dispersion_with_uncertainty(
     den_sum = float(np.sum(denom))
     analytic_rel_var = 3.0 / max(n_p, 1)
     if den_sum <= 0.0:
-        return 1e-8, float(math.sqrt(analytic_rel_var))
+        return 1e-30, float(math.sqrt(analytic_rel_var))
 
-    g_lag = max(float(np.sum(d1 * d1)) / den_sum, 1e-8)
+    g_lag = max(float(np.sum(d1 * d1)) / den_sum, 1e-30)
     r = d1 * d1 - g_lag * denom
     pos_map = np.full(n - lag_k, -1, dtype=int)
     pos_map[idx] = np.arange(n_p)
@@ -754,8 +761,9 @@ def first_pass_mask(
     dilation = max(1, int(math.ceil(cfg.dilation_deg / max(dx, 1e-12))))
     structure = np.ones(2 * dilation + 1, dtype=bool)
 
+    floor = resolve_intensity_floor(y, g)
     mask = np.ones(n, dtype=bool)
-    previous = np.maximum(ys, 1.0)
+    previous = np.maximum(ys, floor)
     last_fit: Optional[dict[str, Any]] = None
     converged = False
     iters_done = 0
@@ -768,8 +776,8 @@ def first_pass_mask(
         fit = fit_chebyshev_lmfit(x, y, mask, pass1_order, g, model_weights=previous)
         last_fit = fit
 
-        previous = np.maximum(fit["background"], 1.0)
-        sigma = np.sqrt(poisson_variance_floor(previous, g))
+        previous = np.maximum(fit["background"], floor)
+        sigma = np.sqrt(poisson_variance_floor(previous, g, floor=floor))
         raw = (y - previous) / sigma
 
         if sw is not None:
@@ -873,14 +881,15 @@ def _fit_local_pseudovoigt(
 
     xx = x[use]
     yy = y[use]
-    sigma = np.sqrt(poisson_variance_floor(background[use], g))
+    floor = resolve_intensity_floor(y, g)
+    sigma = np.sqrt(poisson_variance_floor(background[use], g, floor=floor))
 
     edge = np.abs(xx - center) > 0.7 * half
     intercept = float(np.median(yy[edge])) if np.any(edge) else float(np.median(yy))
     height0 = max(
         float(np.max(yy - background[use])),
         float(candidate["prominence"]),
-        1.0,
+        floor,
     )
 
     params = pvoigt_model.make_params(
@@ -897,7 +906,7 @@ def _fit_local_pseudovoigt(
     )
     params["height"].set(
         min=0.0,
-        max=max(10.0 * height0, 10.0 * float(np.max(yy)), 1.0),
+        max=max(10.0 * height0, 10.0 * float(np.max(yy)), floor),
     )
     params["gamma"].set(
         min=max(dx, 0.02),
@@ -965,7 +974,8 @@ def detect_and_fit_peaks(
         smooth = net
         sg_gain = 1.0
 
-    sigma_pt = np.sqrt(poisson_variance_floor(first_background, g))
+    floor = resolve_intensity_floor(y, g)
+    sigma_pt = np.sqrt(poisson_variance_floor(first_background, g, floor=floor))
     sigma_sm = float(np.median(sigma_pt) * sg_gain)
     prom_thresh = cfg.candidate_prominence_sigma * sigma_sm
 
@@ -1025,7 +1035,7 @@ def detect_and_fit_peaks(
         if fit is None or fit["height_snr"] < cfg.min_height_snr:
             continue
         # Guard against a weak candidate swallowing a much taller neighboring peak.
-        local_ref = max(float(cand["prominence"]), float(cand["raw_local_max"]), 1.0)
+        local_ref = max(float(cand["prominence"]), float(cand["raw_local_max"]), floor)
         if fit["height"] > 3.0 * local_ref:
             continue
         fitted.append({**cand, **fit})
@@ -1135,7 +1145,8 @@ def make_pass2_mask(
     excluded from that mask.
     """
     dx = float(np.median(np.diff(x)))
-    sigma_pt = np.sqrt(poisson_variance_floor(first_background, g))
+    floor = resolve_intensity_floor(first_background, g)
+    sigma_pt = np.sqrt(poisson_variance_floor(first_background, g, floor=floor))
     tau = 0.25 * float(np.median(sigma_pt))
 
     mask = np.array(first_mask, dtype=bool, copy=True)
@@ -1240,6 +1251,7 @@ def snip_baseline(
     *,
     is_uniform: bool = True,
     baseline: Optional[Baseline] = None,
+    scale: float = 1.0,
 ) -> Tuple[np.ndarray, bool, Optional[int]]:
     """
     Pre-smooth (when step is uniform), LLS-transform, clip with ``pybaselines``
@@ -1265,7 +1277,10 @@ def snip_baseline(
         y_work = np.maximum(y_arr, 0.0)
         sg_applied = False
 
-    u = lls_forward(y_work)
+    s = float(scale)
+    if not math.isfinite(s) or s <= 0.0:
+        raise ValueError("scale must be finite and positive.")
+    u = lls_forward(y_work / s)
     algorithm = baseline if baseline is not None else Baseline()
     u_clipped, _ = algorithm.snip(
         u,
@@ -1274,7 +1289,7 @@ def snip_baseline(
         smooth_half_window=None,
         filter_order=cfg.snip_filter_order,
     )
-    reverted = lls_inverse(u_clipped)
+    reverted = lls_inverse(u_clipped) * s
     return reverted, sg_applied, window
 
 
@@ -1289,6 +1304,7 @@ def calibrate_snip_tail_bias(
     dx: float,
     peak_gamma_deg: float,
     peak_height: float,
+    scale: float = 1.0,
 ) -> dict[str, Any]:
     """
     Per-``M`` synthetic Gaussian + Lorentzian tail-bias calibration for SNIP.
@@ -1314,7 +1330,8 @@ def calibrate_snip_tail_bias(
     x_sim = np.arange(n_points, dtype=np.float64) * max(dx, 1e-6)
     span = float(x_sim[-1] - x_sim[0]) if n_points > 1 else 1.0
     gamma = max(float(peak_gamma_deg), 2.0 * max(dx, 1e-6))
-    amp = max(float(peak_height), 3.0 * math.sqrt(max(g * level, 1.0)))
+    floor = float(scale)
+    amp = max(float(peak_height), 3.0 * math.sqrt(max(g * level, floor * floor)))
 
     # Place up to 2 synthetic peaks well inside the interior (Gaussian & Lorentzian).
     if span > 8.0 * gamma and n_points >= 40:
@@ -1345,12 +1362,14 @@ def calibrate_snip_tail_bias(
 
     true_bg = np.full(n_points, float(level), dtype=np.float64)
     mean_profile = true_bg + synth_peaks
-    sigma = np.sqrt(poisson_variance_floor(mean_profile, g))
+    sigma = np.sqrt(poisson_variance_floor(mean_profile, g, floor=floor))
 
     offsets: list[float] = []
     for _ in range(n_trials):
         sim = np.maximum(rng.normal(mean_profile, sigma), 0.0)
-        b_sim, _, _ = snip_baseline(sim, M, cfg, is_uniform=is_uniform, baseline=estimator)
+        b_sim, _, _ = snip_baseline(
+            sim, M, cfg, is_uniform=is_uniform, baseline=estimator, scale=floor
+        )
         offsets.append(float(np.mean(b_sim[eval_mask] - true_bg[eval_mask])))
 
     bias = float(np.mean(offsets))
@@ -1442,8 +1461,9 @@ def compute_background(
     first_mask, first_fit, first_info = first_pass_mask(
         x_arr, y_arr, g_prelim_point, cfg, is_uniform=is_uniform
     )
+    floor_prelim = resolve_intensity_floor(y_arr, g_prelim_point)
     sigma_first = np.sqrt(
-        poisson_variance_floor(first_fit["background"][first_mask], g_prelim_point)
+        poisson_variance_floor(first_fit["background"][first_mask], g_prelim_point, floor=floor_prelim)
     )
     first_resid_full = np.zeros(len(y_arr), dtype=np.float64)
     first_resid_full[first_mask] = (
@@ -1500,8 +1520,9 @@ def compute_background(
     )
     n_mask = int(np.sum(mask_fixed))
 
+    floor_pt = resolve_intensity_floor(y_arr, g_point)
     sigma_mask0 = np.sqrt(
-        poisson_variance_floor(first_fit["background"][mask_fixed], g_point)
+        poisson_variance_floor(first_fit["background"][mask_fixed], g_point, floor=floor_pt)
     )
     resid_mask0 = np.zeros(len(y_arr), dtype=np.float64)
     resid_mask0[mask_fixed] = (
@@ -1567,13 +1588,13 @@ def compute_background(
         M = int(round(0.5 / max(dx, 1e-12)))
     M = max(cfg.snip_min_M, min(M, max_M))
 
-    level = max(float(np.median(y_arr[mask_fixed])), 1.0)
+    med_mask_raw = float(np.median(y_arr[mask_fixed]))
     peak_gamma_ref = max(
         (float(p["gamma"]) for p in peaks), default=max(M * dx / 2.0, 2.0 * dx)
     )
     peak_height_ref = max(
         (float(p["height"]) for p in peaks),
-        default=max(float(np.max(y_arr) - level), 0.0),
+        default=max(float(np.max(y_arr) - med_mask_raw), 0.0),
     )
     Ms = sorted(
         {
@@ -1584,6 +1605,16 @@ def compute_background(
     )
     baseline_obj = Baseline(x_data=x_arr)
     def _fit_models_and_diagnose(g_active: float) -> dict[str, Any]:
+        floor_active = resolve_intensity_floor(y_arr, g_active)
+        # Only rescale SNIP into count-scale LLS when intensities are genuinely
+        # sub-count-scale (median < 10 or g * median < 1); unscaled smoothed scans
+        # with y ~ 100 keep snip_scale = 1.0.
+        snip_scale = (
+            floor_active
+            if (floor_active < 1.0 and (med_mask_raw < 10.0 or g_active * med_mask_raw < 1.0))
+            else 1.0
+        )
+        level_active = max(med_mask_raw, floor_active)
         fits: dict[int, dict[str, Any]] = {}
         aic_table: list[dict[str, Any]] = []
         for order in eligible_orders:
@@ -1638,7 +1669,7 @@ def compute_background(
             runs_ok = math.isfinite(row["z_runs"]) and abs(row["z_runs"]) < cfg.q2_runs_z_limit
             poly_flatness_passed = bool(rho_ok and runs_ok)
 
-            sigma_poly = np.sqrt(poisson_variance_floor(poly_fit["background"], g_active))
+            sigma_poly = np.sqrt(poisson_variance_floor(poly_fit["background"], g_active, floor=floor_active))
             lo = float(np.min(y_arr) - 3.0 * np.median(sigma_poly))
             hi = float(np.max(y_arr))
             poly_range_limits = (lo, hi)
@@ -1653,7 +1684,7 @@ def compute_background(
 
         for mv in Ms:
             bias_info = calibrate_snip_tail_bias(
-                level,
+                level_active,
                 g_active,
                 mv,
                 len(y_arr),
@@ -1662,9 +1693,10 @@ def compute_background(
                 dx=dx,
                 peak_gamma_deg=peak_gamma_ref,
                 peak_height=peak_height_ref,
+                scale=snip_scale,
             )
             raw_snip, sg_flag, sg_win = snip_baseline(
-                y_arr, mv, cfg, is_uniform=is_uniform, baseline=baseline_obj
+                y_arr, mv, cfg, is_uniform=is_uniform, baseline=baseline_obj, scale=snip_scale
             )
             if mv == M:
                 snip_sg_applied = sg_flag
@@ -1706,7 +1738,7 @@ def compute_background(
             primary_bg = snip_bg
             primary_var = snip_var
             dof = max(n_mask - 1, 1)
-            sigma_active = np.sqrt(poisson_variance_floor(primary_bg[mask_fixed], g_active))
+            sigma_active = np.sqrt(poisson_variance_floor(primary_bg[mask_fixed], g_active, floor=floor_active))
             residuals_active = (y_arr[mask_fixed] - primary_bg[mask_fixed]) / sigma_active
             chi2_active = float(residuals_active @ residuals_active)
 
@@ -1727,7 +1759,7 @@ def compute_background(
         candidate_pairs: list[tuple[np.ndarray, np.ndarray]] = [
             (
                 (y_arr[mask_fixed] - snip_bg[mask_fixed])
-                / np.sqrt(poisson_variance_floor(snip_bg[mask_fixed], g_active)),
+                / np.sqrt(poisson_variance_floor(snip_bg[mask_fixed], g_active, floor=floor_active)),
                 snip_bg,
             )
         ]
@@ -1817,6 +1849,8 @@ def compute_background(
             "alternative_corrs": alternative_corrs,
             "diagnosis_cause": diagnosis_cause,
             "likely_smoothing": likely_smoothing,
+            "intensity_floor": floor_active,
+            "snip_scale": snip_scale,
         }
 
     bundle = _fit_models_and_diagnose(g)
@@ -1869,6 +1903,12 @@ def compute_background(
     chi2_active = bundle["chi2_active"]
     alternative_corrs = bundle["alternative_corrs"]
     diagnosis_cause = bundle["diagnosis_cause"]
+    intensity_floor = float(bundle["intensity_floor"])
+    snip_scale = float(bundle["snip_scale"])
+    intensity_units_meta = str((metadata or {}).get("intensity_units", "unknown"))
+    bg_warnings: list[str] = []
+    if intensity_floor < 1.0 and (intensity_units_meta != "counts" or med_mask_raw < 10.0 or g * med_mask_raw < 1.0):
+        bg_warnings.append("NON_COUNT_INTENSITY_SCALE_DETECTED")
 
     y_net = y_arr - primary_bg
 
@@ -1968,6 +2008,9 @@ def compute_background(
         "g_rel_uncertainty": g_rel_eff,
         "g_rel_sample_uncertainty": g_rel_sample,
         "g_smoothing_corrected": g_smoothing_corrected,
+        "intensity_floor": intensity_floor,
+        "snip_scale": snip_scale,
+        "warnings": tuple(bg_warnings),
         "step_uniform": is_uniform,
         "step_rel_dev": step_rel_dev,
         "first_pass": first_info,
