@@ -190,6 +190,7 @@ def test_auto_mode_does_not_infer_doublet_from_lone_legacy_kalpha2_wavelength() 
         "Cu K alpha 2 stripped",
         "Cu Kα2 removed",
         "Cu Kα2 stripped already",
+        "Cu Kα2 was already removed",
     ],
 )
 def test_auto_mode_skips_radiation_labels_declaring_kalpha2_stripped(label: str) -> None:
@@ -202,7 +203,19 @@ def test_auto_mode_skips_radiation_labels_declaring_kalpha2_stripped(label: str)
     np.testing.assert_array_equal(result.I1, net)
 
 
-def test_auto_mode_unstripped_label_is_not_treated_as_absent() -> None:
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Cu Kα2 unstripped",
+        "Cu Ka1+Ka2, background removed",
+        "Cu Ka1+Ka2, background already stripped",
+        "Cu Ka2 non-stripped",
+        "Cu Ka2 not stripped",
+        "Cu Ka2 not   stripped",
+        "Cu Ka2 was not already stripped",
+    ],
+)
+def test_auto_mode_does_not_skip_without_kalpha2_removal(label: str) -> None:
     x, net, var = _arrays()
     result = strip_kalpha2(
         x,
@@ -210,7 +223,8 @@ def test_auto_mode_unstripped_label_is_not_treated_as_absent() -> None:
         var,
         config=RadiationConfig(),
         metadata={
-            "radiation": "Cu Kα2 unstripped",
+            "radiation": label,
+            "kalpha2_present": True,
             "k_alpha1_angstrom": 1.54056,
             "k_alpha2_angstrom": 1.54439,
         },

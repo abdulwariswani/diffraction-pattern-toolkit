@@ -31,8 +31,11 @@ def test_doublet_and_stripped_labels_match_copper(label):
     assert radiation_matches_tube(label, "cu") is expected
 
 
-def test_lone_kalpha2_label_is_rejected():
-    assert radiation_matches_tube("Cu Ka2", "cu") is False
+@pytest.mark.parametrize("label", [
+    "Cu Ka2", "Cu Ka2, background removed", "Cu Ka2 non-stripped", "Cu Ka2 not   stripped",
+])
+def test_lone_kalpha2_label_is_rejected(label):
+    assert radiation_matches_tube(label, "cu") is False
 
 
 def test_init_tube_defaults_to_copper():

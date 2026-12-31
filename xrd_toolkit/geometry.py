@@ -122,7 +122,7 @@ def resolve_wavelength_angstrom(
                     raise ValueError(f"radiation.{attr} must be finite and positive.")
                 return lam, "explicit"
 
-    for key in ("wavelength_angstrom", "k_alpha1_angstrom"):
+    for key in ("wavelength_angstrom", "k_alpha1_angstrom", "lambda_kalpha1"):
         val = _meta_value(parsed_metadata, key)
         if val is not None and val > 0.0:
             return val, "parsed"

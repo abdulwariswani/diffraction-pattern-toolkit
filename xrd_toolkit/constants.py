@@ -35,7 +35,11 @@ _RADIATION_TUBE_RE = re.compile(
 _K_BETA_RE = re.compile(r"k\s*[-_]?\s*(?:beta|β|b)(?![a-z])")
 _K_ALPHA2_RE = re.compile(r"k\s*[-_]?\s*(?:alpha\s*|α\s*|a\s*)2(?![0-9])")
 _K_ALPHA1_RE = re.compile(r"k\s*[-_]?\s*(?:alpha\s*|α\s*|a\s*)1(?![0-9])")
-_STRIPPED_WORD_RE = re.compile(r"(?<!not )\b(?:stripped|removed)\b")
+_K_ALPHA2_REMOVED_RE = re.compile(
+    rf"{_K_ALPHA2_RE.pattern}\s+(?:(?:is|was|has\s+been)\s+)?"
+    r"(?:already\s+)?(?:stripped|removed)\b",
+    re.IGNORECASE,
+)
 _RADIATION_NAME_TO_SYMBOL: dict[str, str] = {
     "copper": "cu",
     "cobalt": "co",
@@ -44,6 +48,11 @@ _RADIATION_NAME_TO_SYMBOL: dict[str, str] = {
     "iron": "fe",
     "silver": "ag",
 }
+
+
+def radiation_indicates_kalpha2_removal(label: str) -> bool:
+    """Recognize an affirmative removal statement directly following K-alpha2."""
+    return _K_ALPHA2_REMOVED_RE.search(label) is not None
 
 
 def radiation_matches_tube(radiation: Any, tube: str) -> bool:
@@ -55,7 +64,7 @@ def radiation_matches_tube(radiation: Any, tube: str) -> bool:
         return False
     # Reject only a lone K-alpha2 line; doublet labels and "K-alpha2 stripped" are valid.
     if _K_ALPHA2_RE.search(text) and not (
-        _K_ALPHA1_RE.search(text) or _STRIPPED_WORD_RE.search(text)
+        _K_ALPHA1_RE.search(text) or radiation_indicates_kalpha2_removal(text)
     ):
         return False
     match = _RADIATION_TUBE_RE.match(text)

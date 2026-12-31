@@ -106,13 +106,19 @@ def test_kalpha2_specific_labels_do_not_receive_cu_default_wavelength(label: str
     assert all(p.d_spacing_angstrom is None for p in res.peaks)
 
 
-def test_lone_kalpha2_wavelength_metadata_blocks_cu_default() -> None:
+@pytest.mark.parametrize(
+    ("primary_key", "secondary_key"),
+    [("k_alpha1_angstrom", "k_alpha2_angstrom"), ("lambda_kalpha1", "lambda_kalpha2")],
+)
+def test_lone_kalpha2_wavelength_metadata_blocks_cu_default(
+    primary_key: str, secondary_key: str
+) -> None:
     fit_res = _mock_fit_result()
     reg = GateRegistry(verbose=False)
     res = compute_geometry(
         fit_res,
         config=ToolkitConfig(),
-        parsed_metadata={"k_alpha2_angstrom": 1.79285},
+        parsed_metadata={secondary_key: 1.79285},
         registry=reg,
     )
     assert res.wavelength_angstrom is None
@@ -123,7 +129,7 @@ def test_lone_kalpha2_wavelength_metadata_blocks_cu_default() -> None:
     res2 = compute_geometry(
         fit_res,
         config=ToolkitConfig(),
-        parsed_metadata={"k_alpha1_angstrom": 1.78897, "k_alpha2_angstrom": 1.79285},
+        parsed_metadata={primary_key: 1.78897, secondary_key: 1.79285},
         registry=GateRegistry(verbose=False),
     )
     assert res2.wavelength_angstrom == pytest.approx(1.78897)
