@@ -76,21 +76,21 @@ def _atomic_json(path: Path, data: Mapping[str, Any]) -> None:
 
 
 def _write_microstructure_csv(path: Path, micro: MicrostructureResult) -> None:
-    """Write the 6-column microstructure CSV.
+    """Write the microstructure CSV.
 
-    Note: an empty ``D_scherrer_nm`` can mean either "below instrument width"
-    (instrument-limited) or "peak not in the requested phase" — the CSV has no
-    flag column; check ``summary.json`` ``microstructure.peaks[].in_phase`` to
-    distinguish.
+    Peaks outside the requested phase have ``in_phase`` False and blank width
+    and size fields, because nothing was computed for them.
     """
-    columns = ("peak_id", "two_theta_corr_deg", "FWHM_obs_deg", "FWHM_inst_deg", "beta_sample_deg", "D_scherrer_nm")
+    columns = ("peak_id", "two_theta_corr_deg", "FWHM_obs_deg", "FWHM_inst_deg", "beta_sample_deg", "D_scherrer_nm", "in_phase")
     with path.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(columns)
         for pk in micro.peaks:
             writer.writerow((pk.peak_id, repr(pk.two_theta_corr_deg), repr(pk.fwhm_obs_deg),
-                             repr(pk.fwhm_inst_deg), repr(pk.beta_sample_deg),
-                             "" if pk.d_scherrer_nm is None else repr(pk.d_scherrer_nm)))
+                             repr(pk.fwhm_inst_deg) if pk.in_phase else "",
+                             repr(pk.beta_sample_deg) if pk.in_phase else "",
+                             "" if pk.d_scherrer_nm is None else repr(pk.d_scherrer_nm),
+                             pk.in_phase))
 
 
 def _finite_float_or_none(value: float) -> Optional[float]:
@@ -136,6 +136,18 @@ def _validate_micro_phase_args(args: argparse.Namespace) -> tuple[Optional[tuple
             file=sys.stderr,
         )
     return targets, tol, all_peaks
+
+
+def _report_phase_problems(scan: Path, micro: MicrostructureResult) -> bool:
+    """Print phase-matching problems to stderr; return True if no peak matched."""
+    problems = [w for w in micro.warnings if w.startswith("PHASE_")]
+    if problems:
+        print(
+            f"WARNING: {scan.name}: phase matching matched {micro.n_phase_matched} peak(s), "
+            f"excluded {micro.n_phase_excluded} ({', '.join(problems)}).",
+            file=sys.stderr,
+        )
+    return "PHASE_WAVELENGTH_OR_ASSIGNMENT_MISMATCH" in problems
 
 
 def _summary(res: PipelineResult, scan: Path, project: Optional[Path], tube: Optional[str],
@@ -348,6 +360,7 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
     finally:
         plt.close(fig)
     micro_res = None
+    no_phase_match = False
     if micro:
         x_smp = result.preproc_result.x_smp
         # Phase targets and geometry peaks are in corrected 2θ coordinates.
@@ -366,9 +379,10 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
             scan_range_deg=scan_range,
         )
         _write_microstructure_csv(out / "microstructure.csv", micro_res)
+        no_phase_match = _report_phase_problems(scan, micro_res)
     _atomic_json(out / "summary.json", _summary(result, scan, project, effective_tube, source, micro_res))
     write_report(out, res=result, unfold_diagnostics=diagnostics)
-    return 2 if strict and not result.registry.all_passed else 0
+    return 2 if strict and (no_phase_match or not result.registry.all_passed) else 0
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
@@ -566,7 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="xrd-toolkit")
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init", help="Initialize calibration project")
-    init.add_argument("project"); init.add_argument("--tube", required=True, choices=tuple(_TUBE_WAVELENGTHS))
+    init.add_argument("project"); init.add_argument("--tube", default="cu", choices=tuple(_TUBE_WAVELENGTHS))
     init.add_argument("--standard", required=True); init.add_argument("--spec", required=True, choices=("lab6", "si640f")); init.add_argument("--a", type=float)
     kb = init.add_mutually_exclusive_group(); kb.add_argument("--kbeta-filtered", action="store_true"); kb.add_argument("--no-kbeta-filtered", action="store_true")
     init.add_argument("--quiet", action="store_true"); init.add_argument("--verbose", action="store_true")

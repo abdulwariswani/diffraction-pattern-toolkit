@@ -34,6 +34,8 @@ _RADIATION_TUBE_RE = re.compile(
 )
 _K_BETA_RE = re.compile(r"k\s*[-_]?\s*(?:beta|β|b)(?![a-z])")
 _K_ALPHA2_RE = re.compile(r"k\s*[-_]?\s*(?:alpha\s*|α\s*|a\s*)2(?![0-9])")
+_K_ALPHA1_RE = re.compile(r"k\s*[-_]?\s*(?:alpha\s*|α\s*|a\s*)1(?![0-9])")
+_STRIPPED_WORD_RE = re.compile(r"(?<!not )\b(?:stripped|removed)\b")
 _RADIATION_NAME_TO_SYMBOL: dict[str, str] = {
     "copper": "cu",
     "cobalt": "co",
@@ -51,7 +53,10 @@ def radiation_matches_tube(radiation: Any, tube: str) -> bool:
         return True
     if _K_BETA_RE.search(text):
         return False
-    if _K_ALPHA2_RE.search(text):
+    # Reject only a lone K-alpha2 line; doublet labels and "K-alpha2 stripped" are valid.
+    if _K_ALPHA2_RE.search(text) and not (
+        _K_ALPHA1_RE.search(text) or _STRIPPED_WORD_RE.search(text)
+    ):
         return False
     match = _RADIATION_TUBE_RE.match(text)
     if match is None:

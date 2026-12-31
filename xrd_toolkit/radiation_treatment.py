@@ -35,7 +35,7 @@ A_LAB6 = LAB6_SRM_660C_A_ANGSTROM
 # and stripped/removed wording, so labels like "Cu Kα2 stripped" count as
 # explicit absence while "unstripped" does not (word boundary required).
 _KA2_LINE_RE = re.compile(r"k\s*[-_]?\s*(?:alpha\s*|α\s*|a\s*)2(?![0-9])")
-_STRIPPED_WORD_RE = re.compile(r"\b(?:stripped|removed)\b")
+_STRIPPED_WORD_RE = re.compile(r"(?<!not )\b(?:stripped|removed)\b")
  
  
 @dataclass

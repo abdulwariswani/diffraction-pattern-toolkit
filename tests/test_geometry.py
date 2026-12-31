@@ -88,7 +88,7 @@ def test_wavelength_resolution_priority() -> None:
 
 @pytest.mark.parametrize(
     "label",
-    ["Cu Kα2", "CuKa2", "Cu K alpha 2", "Cu Kα2 stripped", "Mo Kα2"],
+    ["Cu Kα2", "CuKa2", "Cu K alpha 2", "Mo Kα2"],
 )
 def test_kalpha2_specific_labels_do_not_receive_cu_default_wavelength(label: str) -> None:
     fit_res = _mock_fit_result()
