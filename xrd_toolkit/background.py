@@ -14,7 +14,7 @@ from scipy.signal import find_peaks, peak_widths, savgol_coeffs, savgol_filter
 
 from .config import BackgroundConfig, GateRegistry, Provenance, ProvenanceEntry
 from .constants import poisson_variance_floor, resolve_intensity_floor
-from .ingestion import ScanData
+from .ingestion import ScanData, _normalize_intensity_units
 from .preprocessing import PreprocessedScan
 
 _CONFIRMED_PROVENANCES: frozenset[Provenance] = frozenset(
@@ -1905,17 +1905,23 @@ def compute_background(
     diagnosis_cause = bundle["diagnosis_cause"]
     intensity_floor = float(bundle["intensity_floor"])
     snip_scale = float(bundle["snip_scale"])
-    intensity_units_meta = str((metadata or {}).get("intensity_units", "unknown"))
+    units = _normalize_intensity_units((metadata or {}).get("intensity_units", "unknown"))
+    g_rel_eff = math.hypot(g_rel_sample, cfg.g_rel_uncertainty)
     bg_warnings: list[str] = []
-    if intensity_floor < 1.0 and intensity_units_meta != "counts":
-        bg_warnings.append("NON_COUNT_INTENSITY_SCALE_DETECTED")
+    if intensity_floor < 1.0 and units not in {"counts", "net_counts"}:
+        # Without explicit scale units, require fractional data and rule out
+        # unit dispersion within the estimated uncertainty.
+        if units in {"cps", "arbitrary"} or (
+            g * (1.0 + cfg.q1_sigma_multiplier * g_rel_eff) < 1.0
+            and not np.allclose(y_arr, np.rint(y_arr), atol=1e-9, rtol=0.0)
+        ):
+            bg_warnings.append("NON_COUNT_INTENSITY_SCALE_DETECTED")
 
     y_net = y_arr - primary_bg
 
     # Gate Q1: only validate the dispersion model for explicitly raw scans.
     chi2_red = chi2_active / dof
     stat_dev = math.sqrt(2.0 / dof)
-    g_rel_eff = math.hypot(g_rel_sample, cfg.g_rel_uncertainty)
     combined_dev = math.sqrt(stat_dev * stat_dev + g_rel_eff * g_rel_eff)
     q1_limits = (
         1.0 - cfg.q1_sigma_multiplier * combined_dev,
@@ -2077,11 +2083,13 @@ def estimate_background(
     """
     Convenience wrapper accepting Stage 1 ``ScanData`` or ``PreprocessedScan``.
 
-    Never mutates ``scan.raw_x`` or ``scan.raw_y``.
+    For preprocessed arrays, use their effective units and retain the source
+    metadata and provenance on the scan unchanged. Never mutates the raw arrays.
     """
     if isinstance(scan, PreprocessedScan):
         x_in, y_in = scan.x_smp, scan.y_smp
-        meta = metadata if metadata is not None else scan.metadata
+        source_meta = metadata if metadata is not None else scan.metadata
+        meta = {**(source_meta or {}), "intensity_units": scan.intensity_units}
         prov = provenance if provenance is not None else scan.provenance
         raw_sha = scan.raw_sha256
     elif isinstance(scan, ScanData):

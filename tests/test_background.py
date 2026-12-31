@@ -340,19 +340,25 @@ class TestRefactorGeneralizationRequirements:
         assert res.correlation.l_corr_steps > 15
         assert res.diagnostics["g_smoothing_corrected"] is False
 
-    def test_confirmed_low_counts_do_not_trigger_non_count_warning(self) -> None:
+    @pytest.mark.parametrize(
+        ("units", "scale", "warn"),
+        [("counts", 1.0, False), ("unknown", 1.0, False), ("unknown", 0.99, False), ("cps", 1.0, True)],
+    )
+    def test_low_count_dispersion_warning_uses_scale_evidence(
+        self, units: str, scale: float, warn: bool
+    ) -> None:
         x = np.linspace(20.0, 80.0, 1200)
         y = np.random.default_rng(0).poisson(1.0, size=len(x))
         res = compute_background(
             x,
-            y,
+            y * scale,
             config=BackgroundConfig(method="chebyshev", candidate_orders=(0,), snip_bias_trials=0),
-            metadata={"intensity_units": "counts"},
+            metadata={"intensity_units": units},
         )
 
         assert np.median(y) == 1.0
         assert res.diagnostics["intensity_floor"] < 1.0
-        assert "NON_COUNT_INTENSITY_SCALE_DETECTED" not in res.diagnostics["warnings"]
+        assert ("NON_COUNT_INTENSITY_SCALE_DETECTED" in res.diagnostics["warnings"]) == warn
 
     def test_scaled_intensities_estimate_g_snip_zero_constant_and_warning(self) -> None:
         from xrd_toolkit.constants import poisson_variance_floor, resolve_intensity_floor
