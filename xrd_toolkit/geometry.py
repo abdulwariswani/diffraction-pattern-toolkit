@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -315,7 +315,13 @@ class MicrostructurePeak:
     fwhm_inst_deg: float
     beta_sample_deg: float
     d_scherrer_nm: Optional[float]
+    # True when the peak is excluded from the Williamson-Hall regression.
+    # Overloaded: also True for peaks excluded by phase filtering (in_phase=False),
+    # not only instrument-limited peaks — see in_phase to distinguish.
     excluded_from_wh: bool
+    in_phase: bool = True
+    phase_target_deg: Optional[float] = None
+    phase_residual_deg: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -333,6 +339,106 @@ class MicrostructureResult:
     wh_intercept: Optional[float]
     wh_r_squared: Optional[float]
     warnings: tuple[str, ...]
+    phase_targets_deg: Optional[tuple[float, ...]] = None
+    phase_tol_deg: Optional[float] = None
+    all_peaks: bool = False
+    n_phase_matched: int = 0
+    n_phase_excluded: int = 0
+    unmatched_targets_deg: tuple[float, ...] = ()
+
+
+def _validate_phase_targets(
+    phase_targets_deg: Sequence[float],
+    phase_tol_deg: float,
+) -> tuple[tuple[float, ...], float]:
+    """Validate and sort user-supplied phase target 2theta angles (deg) and tolerance."""
+    if isinstance(phase_tol_deg, bool):
+        raise ValueError("phase_tol_deg must be finite and positive.")
+    tol = float(phase_tol_deg)
+    if not math.isfinite(tol) or tol <= 0.0:
+        raise ValueError("phase_tol_deg must be finite and positive.")
+
+    if isinstance(phase_targets_deg, (str, bytes)):
+        raise ValueError(
+            "phase_targets_deg must be a sequence of finite 2theta angles in (0, 180) deg."
+        )
+    try:
+        raw_items = list(phase_targets_deg)
+    except TypeError as exc:
+        raise ValueError(
+            "phase_targets_deg must be a sequence of finite 2theta angles in (0, 180) deg."
+        ) from exc
+    if not raw_items:
+        raise ValueError("phase_targets_deg must be non-empty.")
+
+    parsed: list[float] = []
+    for item in raw_items:
+        if isinstance(item, bool):
+            raise ValueError(f"phase_targets_deg contains non-numeric value {item!r}.")
+        try:
+            val = float(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"phase_targets_deg contains non-numeric value {item!r}."
+            ) from exc
+        if not math.isfinite(val) or not (0.0 < val < 180.0):
+            raise ValueError(
+                f"phase_targets_deg entries must be finite angles in (0, 180) deg; got {item!r}."
+            )
+        parsed.append(val)
+
+    parsed.sort()
+    for i in range(1, len(parsed)):
+        if abs(parsed[i] - parsed[i - 1]) <= 1e-9:
+            raise ValueError(
+                f"phase_targets_deg contains duplicate angle {parsed[i]:g} deg."
+            )
+    return tuple(parsed), tol
+
+
+def _match_peaks_to_targets(
+    geom_peaks: Sequence[Any],
+    targets_deg: tuple[float, ...],
+    tol_deg: float,
+) -> tuple[dict[int, tuple[float, float]], tuple[float, ...], list[int]]:
+    """Greedily match zero-shift-corrected peak angles to target 2theta lines (1-to-1)."""
+    candidates: list[tuple[float, int, int]] = []
+    valid_obs: list[tuple[int, float]] = []
+    for obs_idx, gpk in enumerate(geom_peaks):
+        tt_corr = float(gpk.two_theta_corr_deg)
+        if not math.isfinite(tt_corr) or not (0.0 < tt_corr < 180.0):
+            continue
+        valid_obs.append((obs_idx, tt_corr))
+        for tgt_idx, tgt in enumerate(targets_deg):
+            dist = abs(tt_corr - tgt)
+            if dist <= tol_deg:
+                candidates.append((dist, obs_idx, tgt_idx))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    used_obs: set[int] = set()
+    used_tgt: set[int] = set()
+    matched: dict[int, tuple[float, float]] = {}
+
+    for _, obs_idx, tgt_idx in candidates:
+        if obs_idx in used_obs or tgt_idx in used_tgt:
+            continue
+        used_obs.add(obs_idx)
+        used_tgt.add(tgt_idx)
+        tgt = targets_deg[tgt_idx]
+        tt_corr = float(geom_peaks[obs_idx].two_theta_corr_deg)
+        matched[obs_idx] = (tgt, tt_corr - tgt)
+
+    unmatched_targets = tuple(
+        tgt for idx, tgt in enumerate(targets_deg) if idx not in used_tgt
+    )
+    near_miss_limit = 2.0 * tol_deg
+    near_misses = [
+        obs_idx
+        for obs_idx, tt_corr in valid_obs
+        if obs_idx not in used_obs
+        and any(abs(tt_corr - tgt) <= near_miss_limit for tgt in targets_deg)
+    ]
+    return matched, unmatched_targets, near_misses
 
 
 def compute_scherrer_or_wh(
@@ -341,11 +447,43 @@ def compute_scherrer_or_wh(
     cal_result: Any,
     *,
     k_scherrer: float = 0.9,
+    phase_targets_deg: Optional[Sequence[float]] = None,
+    phase_tol_deg: float = 0.25,
+    all_peaks: bool = False,
+    scan_range_deg: Optional[tuple[float, float]] = None,
 ) -> MicrostructureResult:
-    """Compute Scherrer crystallite size and Williamson-Hall strain/size (Gaussian quadrature)."""
+    """Compute Scherrer crystallite size and Williamson-Hall strain/size (Gaussian quadrature).
+
+    When ``phase_targets_deg`` is ``None``, ``all_peaks=True`` is required;
+    omitting both raises ``ValueError``.
+    """
     k_val = float(k_scherrer)
     if not math.isfinite(k_val) or k_val <= 0.0:
         raise ValueError("k_scherrer must be finite and positive.")
+
+    if phase_targets_deg is not None and all_peaks:
+        raise ValueError("Cannot specify both phase_targets_deg and all_peaks=True.")
+    if phase_targets_deg is None and not all_peaks:
+        raise ValueError(
+            "compute_scherrer_or_wh requires phase_targets_deg=[...] or all_peaks=True; "
+            "see CLI --phase / --all-peaks"
+        )
+
+    targets: Optional[tuple[float, ...]] = None
+    tol_used: Optional[float] = None
+    if phase_targets_deg is not None:
+        targets, tol_used = _validate_phase_targets(phase_targets_deg, phase_tol_deg)
+
+    scan_bounds: Optional[tuple[float, float]] = None
+    if scan_range_deg is not None:
+        if len(scan_range_deg) != 2:
+            raise ValueError("scan_range_deg must be a 2-tuple (min_deg, max_deg).")
+        lo, hi = float(scan_range_deg[0]), float(scan_range_deg[1])
+        if not (math.isfinite(lo) and math.isfinite(hi)) or not (hi > lo):
+            raise ValueError(
+                f"scan_range_deg requires finite max_deg > min_deg; got ({lo}, {hi})."
+            )
+        scan_bounds = (lo, hi)
 
     lam_a = getattr(geom_result, "wavelength_angstrom", None)
     if (
@@ -365,6 +503,9 @@ def compute_scherrer_or_wh(
             wh_intercept=None,
             wh_r_squared=None,
             warnings=("MICROSTRUCTURE_SKIPPED_NO_CAGLIOTI_CALIBRATION",),
+            phase_targets_deg=targets,
+            phase_tol_deg=tol_used,
+            all_peaks=bool(all_peaks),
         )
 
     if lam_a is None or not math.isfinite(float(lam_a)) or float(lam_a) <= 0.0:
@@ -380,6 +521,9 @@ def compute_scherrer_or_wh(
             wh_intercept=None,
             wh_r_squared=None,
             warnings=("MICROSTRUCTURE_SKIPPED_NO_WAVELENGTH",),
+            phase_targets_deg=targets,
+            phase_tol_deg=tol_used,
+            all_peaks=bool(all_peaks),
         )
 
     fit_peaks = tuple(getattr(fit_result, "peaks", ()) or ())
@@ -390,8 +534,31 @@ def compute_scherrer_or_wh(
             "must have matching lengths."
         )
 
-    lam_nm = float(lam_a) / 10.0
     warnings: list[str] = []
+    matched_by_idx: Optional[dict[int, tuple[float, float]]] = None
+    unmatched_targets: tuple[float, ...] = ()
+    if targets is not None:
+        assert tol_used is not None
+        if scan_bounds is not None and any(
+            tgt < scan_bounds[0] or tgt > scan_bounds[1] for tgt in targets
+        ):
+            warnings.append("PHASE_TARGETS_OUTSIDE_SCAN_RANGE")
+        matched_by_idx, unmatched_targets, near_misses = _match_peaks_to_targets(
+            geom_peaks, targets, tol_used
+        )
+        if not matched_by_idx:
+            warnings.append("PHASE_WAVELENGTH_OR_ASSIGNMENT_MISMATCH")
+        if unmatched_targets:
+            warnings.append("PHASE_TARGET_NOT_FOUND")
+        if near_misses:
+            warnings.append("PHASE_NEAR_MISS_PEAK_EXCLUDED")
+        n_phase_matched = len(matched_by_idx)
+        n_phase_excluded = len(fit_peaks) - n_phase_matched
+    else:
+        n_phase_matched = len(fit_peaks)
+        n_phase_excluded = 0
+
+    lam_nm = float(lam_a) / 10.0
     micro_peaks: list[MicrostructurePeak] = []
     wh_x: list[float] = []
     wh_y: list[float] = []
@@ -400,6 +567,28 @@ def compute_scherrer_or_wh(
     for idx, (fpk, gpk) in enumerate(zip(fit_peaks, geom_peaks)):
         tt_corr = float(gpk.two_theta_corr_deg)
         fwhm_obs_deg = float(fpk.fwhm_deg)
+        if matched_by_idx is not None:
+            match_info = matched_by_idx.get(idx)
+            if match_info is None:
+                micro_peaks.append(
+                    MicrostructurePeak(
+                        peak_id=idx,
+                        two_theta_corr_deg=tt_corr,
+                        fwhm_obs_deg=fwhm_obs_deg,
+                        fwhm_inst_deg=0.0,
+                        beta_sample_deg=0.0,
+                        d_scherrer_nm=None,
+                        excluded_from_wh=True,
+                        in_phase=False,
+                        phase_target_deg=None,
+                        phase_residual_deg=None,
+                    )
+                )
+                continue
+            target_deg, resid_deg = match_info
+        else:
+            target_deg, resid_deg = None, None
+
         if not math.isfinite(tt_corr) or not math.isfinite(fwhm_obs_deg) or not (0.0 < tt_corr < 180.0):
             any_inst_limited = True
             micro_peaks.append(
@@ -411,6 +600,9 @@ def compute_scherrer_or_wh(
                     beta_sample_deg=0.0,
                     d_scherrer_nm=None,
                     excluded_from_wh=True,
+                    in_phase=True,
+                    phase_target_deg=target_deg,
+                    phase_residual_deg=resid_deg,
                 )
             )
             continue
@@ -437,6 +629,9 @@ def compute_scherrer_or_wh(
                     beta_sample_deg=0.0,
                     d_scherrer_nm=None,
                     excluded_from_wh=True,
+                    in_phase=True,
+                    phase_target_deg=target_deg,
+                    phase_residual_deg=resid_deg,
                 )
             )
             continue
@@ -456,6 +651,9 @@ def compute_scherrer_or_wh(
                 beta_sample_deg=beta_deg,
                 d_scherrer_nm=d_nm,
                 excluded_from_wh=False,
+                in_phase=True,
+                phase_target_deg=target_deg,
+                phase_residual_deg=resid_deg,
             )
         )
         wh_x.append(4.0 * sin_t)
@@ -479,6 +677,12 @@ def compute_scherrer_or_wh(
             wh_intercept=None,
             wh_r_squared=None,
             warnings=tuple(warnings),
+            phase_targets_deg=targets,
+            phase_tol_deg=tol_used,
+            all_peaks=bool(all_peaks),
+            n_phase_matched=n_phase_matched,
+            n_phase_excluded=n_phase_excluded,
+            unmatched_targets_deg=unmatched_targets,
         )
 
     x_arr = np.asarray(wh_x, dtype=float)
@@ -497,6 +701,12 @@ def compute_scherrer_or_wh(
             wh_intercept=None,
             wh_r_squared=None,
             warnings=tuple(warnings),
+            phase_targets_deg=targets,
+            phase_tol_deg=tol_used,
+            all_peaks=bool(all_peaks),
+            n_phase_matched=n_phase_matched,
+            n_phase_excluded=n_phase_excluded,
+            unmatched_targets_deg=unmatched_targets,
         )
 
     slope, intercept = (float(v) for v in np.polyfit(x_arr, y_arr, 1))
@@ -536,4 +746,10 @@ def compute_scherrer_or_wh(
         wh_intercept=intercept,
         wh_r_squared=wh_r2,
         warnings=tuple(warnings),
+        phase_targets_deg=targets,
+        phase_tol_deg=tol_used,
+        all_peaks=bool(all_peaks),
+        n_phase_matched=n_phase_matched,
+        n_phase_excluded=n_phase_excluded,
+        unmatched_targets_deg=unmatched_targets,
     )

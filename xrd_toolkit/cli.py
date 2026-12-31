@@ -76,6 +76,13 @@ def _atomic_json(path: Path, data: Mapping[str, Any]) -> None:
 
 
 def _write_microstructure_csv(path: Path, micro: MicrostructureResult) -> None:
+    """Write the 6-column microstructure CSV.
+
+    Note: an empty ``D_scherrer_nm`` can mean either "below instrument width"
+    (instrument-limited) or "peak not in the requested phase" — the CSV has no
+    flag column; check ``summary.json`` ``microstructure.peaks[].in_phase`` to
+    distinguish.
+    """
     columns = ("peak_id", "two_theta_corr_deg", "FWHM_obs_deg", "FWHM_inst_deg", "beta_sample_deg", "D_scherrer_nm")
     with path.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
@@ -86,14 +93,73 @@ def _write_microstructure_csv(path: Path, micro: MicrostructureResult) -> None:
                              "" if pk.d_scherrer_nm is None else repr(pk.d_scherrer_nm)))
 
 
+def _finite_float_or_none(value: float) -> Optional[float]:
+    return value if math.isfinite(value) else None
+
+
+def _parse_phase_targets(raw: str) -> tuple[float, ...]:
+    text = str(raw).strip()
+    if not text:
+        raise _CLIArgOrInputError("--phase requires a comma-separated list of 2theta angles in (0, 180) deg.")
+    parsed: list[float] = []
+    for tok in text.split(","):
+        piece = tok.strip()
+        if not piece:
+            raise _CLIArgOrInputError(f"Invalid --phase list {raw!r}: empty angle entry.")
+        try:
+            val = float(piece)
+        except ValueError as exc:
+            raise _CLIArgOrInputError(f"Invalid --phase angle {piece!r}: expected a finite float in (0, 180) deg.") from exc
+        if not math.isfinite(val) or not (0.0 < val < 180.0):
+            raise _CLIArgOrInputError(f"Invalid --phase angle {piece!r}: must be finite and in (0, 180) deg.")
+        parsed.append(val)
+    parsed.sort()
+    for i in range(1, len(parsed)):
+        if abs(parsed[i] - parsed[i - 1]) <= 1e-9:
+            raise _CLIArgOrInputError(f"Duplicate --phase angle {parsed[i]:g} deg.")
+    return tuple(parsed)
+
+
+def _validate_micro_phase_args(args: argparse.Namespace) -> tuple[Optional[tuple[float, ...]], float, bool]:
+    tol = float(args.phase_tol)
+    if not math.isfinite(tol) or tol <= 0.0:
+        raise _CLIArgOrInputError(f"--phase-tol must be finite and positive; got {args.phase_tol!r}.")
+    targets = _parse_phase_targets(args.phase) if args.phase is not None else None
+    all_peaks = bool(args.all_peaks)
+    if targets is not None and all_peaks:
+        raise _CLIArgOrInputError("Cannot pass both --phase and --all-peaks.")
+    if args.micro and targets is None and not all_peaks:
+        raise _CLIArgOrInputError("--micro requires --phase <2theta_deg,...> or --all-peaks.")
+    if not args.micro and targets is not None:
+        print(
+            "WARNING: --phase has no effect without --micro; re-run with --micro --phase ...",
+            file=sys.stderr,
+        )
+    return targets, tol, all_peaks
+
+
 def _summary(res: PipelineResult, scan: Path, project: Optional[Path], tube: Optional[str],
              source: Mapping[str, Any], micro: Optional[MicrostructureResult]) -> dict[str, Any]:
     md = None if micro is None else {
         "computed": micro.computed, "k_scherrer": micro.k_scherrer,
+        "all_peaks": micro.all_peaks,
+        "phase_targets_deg": list(micro.phase_targets_deg) if micro.phase_targets_deg is not None else None,
+        "phase_tol_deg": micro.phase_tol_deg,
+        "n_phase_matched": micro.n_phase_matched,
+        "n_phase_excluded": micro.n_phase_excluded,
+        "unmatched_targets_deg": list(micro.unmatched_targets_deg),
         "n_peaks_total": len(micro.peaks), "n_broadened_peaks": micro.n_broadened_peaks,
         "wh_computed": micro.wh_computed, "wh_d_nm": micro.wh_d_nm,
         "wh_microstrain": micro.wh_microstrain, "wh_intercept": micro.wh_intercept,
         "wh_r_squared": micro.wh_r_squared, "warnings": list(micro.warnings),
+        "peaks": [{
+            "peak_id": pk.peak_id,
+            "two_theta_corr_deg": _finite_float_or_none(pk.two_theta_corr_deg),
+            "in_phase": pk.in_phase,
+            "phase_target_deg": pk.phase_target_deg,
+            "phase_residual_deg": pk.phase_residual_deg,
+            "excluded_from_wh": pk.excluded_from_wh,
+        } for pk in micro.peaks],
     }
     return {
         "schema_version": SCHEMA_VERSION, "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -163,7 +229,10 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
                  standard: Optional[str], spec_name: Optional[str], lattice: Optional[float],
                  units: Optional[str], time_step: Optional[float], status: Optional[str],
                  micro: bool, diagnostics: bool, strict: bool, max_age: int,
-                 quiet: bool, verbose: bool, emit_cal_notices: bool = True) -> int:
+                 quiet: bool, verbose: bool, emit_cal_notices: bool = True,
+                 phase_targets_deg: Optional[Sequence[float]] = None,
+                 phase_tol_deg: float = 0.25,
+                 all_peaks: bool = False) -> int:
     if not scan.is_file():
         raise _CLIArgOrInputError(f"Scan file not found: {scan}")
     if (standard is None) != (spec_name is None):
@@ -280,7 +349,17 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
         plt.close(fig)
     micro_res = None
     if micro:
-        micro_res = compute_scherrer_or_wh(result.fit_result, result.geometry_result, result.calibration_result)
+        x_smp = result.preproc_result.x_smp
+        scan_range = (float(x_smp.min()), float(x_smp.max())) if len(x_smp) >= 2 else None
+        micro_res = compute_scherrer_or_wh(
+            result.fit_result,
+            result.geometry_result,
+            result.calibration_result,
+            phase_targets_deg=phase_targets_deg,
+            phase_tol_deg=phase_tol_deg,
+            all_peaks=all_peaks,
+            scan_range_deg=scan_range,
+        )
         _write_microstructure_csv(out / "microstructure.csv", micro_res)
     _atomic_json(out / "summary.json", _summary(result, scan, project, effective_tube, source, micro_res))
     write_report(out, res=result, unfold_diagnostics=diagnostics)
@@ -288,14 +367,17 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
+    phase_targets, phase_tol, all_peaks = _validate_micro_phase_args(args)
     return _run_analyze(Path(args.scan), Path(args.out), project=Path(args.project) if args.project else None,
         tube=args.tube, standard=args.standard, spec_name=args.spec, lattice=args.a,
         units=args.units_in, time_step=args.time_per_step, status=args.scan_status,
         micro=args.micro, diagnostics=args.diagnostics, strict=args.strict,
-        max_age=args.max_calibration_age_days, quiet=args.quiet, verbose=args.verbose)
+        max_age=args.max_calibration_age_days, quiet=args.quiet, verbose=args.verbose,
+        phase_targets_deg=phase_targets, phase_tol_deg=phase_tol, all_peaks=all_peaks)
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
+    phase_targets, phase_tol, all_peaks = _validate_micro_phase_args(args)
     in_dir = Path(args.scan_dir)
     if not in_dir.is_dir():
         raise _CLIArgOrInputError(f"Batch input directory not found: {in_dir}")
@@ -342,7 +424,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 lattice=None, units=args.units_in, time_step=args.time_per_step, status=args.scan_status,
                 micro=args.micro, diagnostics=args.diagnostics, strict=args.strict,
                 max_age=args.max_calibration_age_days, quiet=args.quiet, verbose=args.verbose,
-                emit_cal_notices=False)
+                emit_cal_notices=False, phase_targets_deg=phase_targets,
+                phase_tol_deg=phase_tol, all_peaks=all_peaks)
         except (_CLIArgOrInputError, GateHalt, ValueError) as exc:
             code, err = 3, str(exc)
         except _CLICalibrationError as exc:
@@ -487,7 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
     def analysis_flags(p: argparse.ArgumentParser, required: bool) -> None:
         p.add_argument("--project", required=required, default=None); p.add_argument("--out", required=True)
         p.add_argument("--tube", choices=tuple(_TUBE_WAVELENGTHS)); p.add_argument("--units-in", choices=("counts", "cps")); p.add_argument("--time-per-step", type=float)
-        p.add_argument("--scan-status", choices=("raw", "smoothed", "unknown")); p.add_argument("--micro", action="store_true"); p.add_argument("--diagnostics", action="store_true"); p.add_argument("--strict", action="store_true")
+        p.add_argument("--scan-status", choices=("raw", "smoothed", "unknown")); p.add_argument("--micro", action="store_true"); p.add_argument("--phase", default=None, help="Comma-separated target 2theta angles (deg) to include in --micro size/strain"); p.add_argument("--phase-tol", type=float, default=0.25, help="Matching tolerance in deg for --phase (default: 0.25)"); p.add_argument("--all-peaks", action="store_true", help="Allow --micro to use all peaks without --phase filtering"); p.add_argument("--diagnostics", action="store_true"); p.add_argument("--strict", action="store_true")
         p.add_argument("--max-calibration-age-days", type=int, default=30); p.add_argument("--quiet", action="store_true"); p.add_argument("--verbose", action="store_true")
     analyze = sub.add_parser("analyze", help="Analyze one scan"); analyze.add_argument("scan"); analyze.add_argument("--standard"); analyze.add_argument("--spec", choices=("lab6", "si640f")); analyze.add_argument("--a", type=float); analysis_flags(analyze, False)
     batch = sub.add_parser("batch", help="Analyze scans in a directory"); batch.add_argument("scan_dir"); analysis_flags(batch, True)

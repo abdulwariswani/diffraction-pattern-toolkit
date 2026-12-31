@@ -169,3 +169,77 @@ def test_summary_records_assumed_cu_wavelength_source(tmp_path: Path) -> None:
     )
     assert summary["wavelength_source"] == "assumed_cu_default"
     assert summary["wavelength_assumed"] is True
+
+
+def test_cli_micro_requires_phase_or_all_peaks_and_batch_fails_fast(tmp_path: Path) -> None:
+    scan = tmp_path / "scan.xy"
+    scan.write_text("30.0\t100\n31.0\t110\n", encoding="utf-8")
+
+    # --micro without --phase/--all-peaks -> exit 3 before any analysis runs.
+    assert main(["analyze", str(scan), "--micro", "--out", str(tmp_path / "o1")]) == 3
+    # Mutually exclusive flags.
+    assert main(["analyze", str(scan), "--micro", "--phase", "30.0", "--all-peaks",
+                 "--out", str(tmp_path / "o2")]) == 3
+    # Invalid --phase / --phase-tol values.
+    assert main(["analyze", str(scan), "--micro", "--phase", "abc",
+                 "--out", str(tmp_path / "o3")]) == 3
+    assert main(["analyze", str(scan), "--micro", "--phase", "30.0", "--phase-tol", "0",
+                 "--out", str(tmp_path / "o4")]) == 3
+
+    # Batch validates up-front: fails fast even with a missing/corrupt project.
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    assert main(["batch", str(tmp_path), "--project", str(proj), "--micro",
+                 "--out", str(tmp_path / "batch_out")]) == 3
+
+
+def test_cli_phase_without_micro_warns_and_report_displays_phase_metadata(
+    tmp_path: Path, capsys
+) -> None:
+    scan = tmp_path / "scan.xy"
+    scan.write_text("30.0\t100\n31.0\t110\n", encoding="utf-8")
+    main(["analyze", str(scan), "--phase", "30.0", "--out", str(tmp_path / "out")])
+    assert "--phase has no effect without --micro" in capsys.readouterr().err
+
+    results = tmp_path / "results"
+    _write_results(results)
+    (results / "microstructure.csv").write_text(
+        "peak_id,two_theta_corr_deg,FWHM_obs_deg,FWHM_inst_deg,beta_sample_deg,D_scherrer_nm\n"
+        "0,30.1000,0.30,0.10,0.0200,12.5\n"
+        "1,44.7000,0.30,0.10,0.0200,\n",
+        encoding="utf-8",
+    )
+    summary_path = results / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["microstructure"] = {
+        "computed": True, "k_scherrer": 0.9, "all_peaks": False,
+        "phase_targets_deg": [30.1, 44.7], "phase_tol_deg": 0.25,
+        "n_phase_matched": 1, "n_phase_excluded": 1,
+        "unmatched_targets_deg": [99.9],
+        "n_peaks_total": 2, "n_broadened_peaks": 1, "wh_computed": False,
+        "wh_d_nm": None, "wh_microstrain": None, "wh_intercept": None,
+        "wh_r_squared": None, "warnings": ["PHASE_TARGET_NOT_FOUND"],
+        "peaks": [
+            {"peak_id": 0, "two_theta_corr_deg": 30.1, "in_phase": True,
+             "phase_target_deg": 30.1, "phase_residual_deg": 0.0,
+             "excluded_from_wh": False},
+            {"peak_id": 1, "two_theta_corr_deg": 44.7, "in_phase": False,
+             "phase_target_deg": None, "phase_residual_deg": None,
+             "excluded_from_wh": True},
+        ],
+    }
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+
+    text = write_report(results).read_text(encoding="utf-8")
+    assert "Phase targets (2θ°):" in text
+    assert "30.100, 44.700" in text
+    assert "Matched:</strong> 1" in text
+    assert "Excluded:</strong> 1" in text
+    assert "Unmatched targets (2θ°): 99.900" in text
+
+    # --all-peaks mode renders the alternate label instead.
+    summary["microstructure"]["phase_targets_deg"] = None
+    summary["microstructure"]["all_peaks"] = True
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    text = write_report(results).read_text(encoding="utf-8")
+    assert "all peaks (--all-peaks)" in text

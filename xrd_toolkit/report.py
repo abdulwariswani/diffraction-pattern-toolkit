@@ -145,6 +145,15 @@ def write_report(
             dwh = f'{float(micro["wh_d_nm"]):.2f} nm' if micro.get("wh_d_nm") is not None else "—"
             eps = f'{float(micro["wh_microstrain"]):.6g}' if micro.get("wh_microstrain") is not None else "—"
             wh = f'<div><strong>W-H Crystallite Size D:</strong> {_esc(dwh)} | <strong>Microstrain ε:</strong> {_esc(eps)} | <strong>R²:</strong> {_esc(r2)} | <strong>Broadened peaks:</strong> {_esc(micro.get("n_broadened_peaks"))}</div>'
+            if micro.get("phase_targets_deg") is not None:
+                tgts = ", ".join(f"{float(t):.3f}" for t in micro["phase_targets_deg"])
+                tol_txt = f"±{float(micro['phase_tol_deg']):g}°" if micro.get("phase_tol_deg") is not None else ""
+                wh += f'<div><strong>Phase targets (2θ°):</strong> {_esc(tgts)} ({_esc(tol_txt)}) | <strong>Matched:</strong> {_esc(micro.get("n_phase_matched", 0))} | <strong>Excluded:</strong> {_esc(micro.get("n_phase_excluded", 0))}</div>'
+                unmatched = micro.get("unmatched_targets_deg") or ()
+                if unmatched:
+                    wh += f'<div class="muted">Unmatched targets (2θ°): {_esc(", ".join(f"{float(t):.3f}" for t in unmatched))}</div>'
+            elif micro.get("all_peaks"):
+                wh += '<div><strong>Phase filter:</strong> all peaks (--all-peaks)</div>'
             warns = ", ".join(map(str, micro.get("warnings", ())))
             if warns:
                 wh += f'<div class="muted">Warnings: {_esc(warns)}</div>'
