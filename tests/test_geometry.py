@@ -86,6 +86,50 @@ def test_wavelength_resolution_priority() -> None:
     assert resolve_wavelength_angstrom(explicit_cfg, parsed_dict) == (0.70930, "explicit")
 
 
+@pytest.mark.parametrize(
+    "label",
+    ["Cu Kα2", "CuKa2", "Cu K alpha 2", "Cu Kα2 stripped", "Mo Kα2"],
+)
+def test_kalpha2_specific_labels_do_not_receive_cu_default_wavelength(label: str) -> None:
+    fit_res = _mock_fit_result()
+    reg = GateRegistry(verbose=False)
+    res = compute_geometry(
+        fit_res,
+        config=ToolkitConfig(),
+        parsed_metadata={"radiation": label},
+        registry=reg,
+    )
+    assert res.d_computed is False
+    assert res.wavelength_angstrom is None
+    assert res.wavelength_source == "none"
+    assert "WAVELENGTH_MISSING_D_SKIPPED" in res.warnings
+    assert all(p.d_spacing_angstrom is None for p in res.peaks)
+
+
+def test_lone_kalpha2_wavelength_metadata_blocks_cu_default() -> None:
+    fit_res = _mock_fit_result()
+    reg = GateRegistry(verbose=False)
+    res = compute_geometry(
+        fit_res,
+        config=ToolkitConfig(),
+        parsed_metadata={"k_alpha2_angstrom": 1.79285},
+        registry=reg,
+    )
+    assert res.wavelength_angstrom is None
+    assert res.wavelength_source == "none"
+    assert res.d_computed is False
+
+    # A parsed primary (K-alpha1) wavelength still takes precedence over K-alpha2.
+    res2 = compute_geometry(
+        fit_res,
+        config=ToolkitConfig(),
+        parsed_metadata={"k_alpha1_angstrom": 1.78897, "k_alpha2_angstrom": 1.79285},
+        registry=GateRegistry(verbose=False),
+    )
+    assert res2.wavelength_angstrom == pytest.approx(1.78897)
+    assert res2.wavelength_source == "parsed"
+
+
 def test_goniometer_radius_precedence() -> None:
     assert resolve_goniometer_radius_mm(ToolkitConfig(), None) == (240.0, "assumed_fallback")
     assert resolve_goniometer_radius_mm(
@@ -236,7 +280,7 @@ def test_compute_scherrer_or_wh_wh_edge_cases() -> None:
     assert all(math.isfinite(pk.beta_sample_deg) for pk in nonfinite.peaks)
 
 
-@pytest.mark.parametrize("label", ["Cu", "CuKa", "Cu-Ka", "Cu_Ka", "CuKα", "Copper"])
+@pytest.mark.parametrize("label", ["Cu", "CuKa", "Cu-Ka", "Cu_Ka", "CuKα", "Copper", "Cu Kα1", "CuKa1"])
 def test_cu_radiation_spellings_receive_cu_default_wavelength(label: str) -> None:
     lam, src = resolve_wavelength_angstrom(ToolkitConfig(), {"radiation": label})
     assert lam == pytest.approx(1.540593)

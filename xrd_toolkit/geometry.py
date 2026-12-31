@@ -127,6 +127,12 @@ def resolve_wavelength_angstrom(
         if val is not None and val > 0.0:
             return val, "parsed"
 
+    # A lone secondary-line wavelength (e.g. only K-alpha2) contradicts the
+    # tube default; leave the primary wavelength unresolved rather than assume.
+    for key in ("k_alpha2_angstrom", "lambda_kalpha2"):
+        if _meta_value(parsed_metadata, key) is not None:
+            return None, "none"
+
     tube_key = _resolve_default_tube(config, default_tube)
     if tube_key is not None:
         rad_meta = _meta_str(parsed_metadata, "radiation")

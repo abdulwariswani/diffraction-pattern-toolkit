@@ -180,3 +180,40 @@ def test_auto_mode_does_not_infer_doublet_from_lone_legacy_kalpha2_wavelength() 
     )
     assert result.warnings == ("KALPHA2_STATUS_UNKNOWN",)
     np.testing.assert_array_equal(result.I1, net)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Cu Kα2 stripped",
+        "Cu Ka2 stripped",
+        "Cu K alpha 2 stripped",
+        "Cu Kα2 removed",
+        "Cu Kα2 stripped already",
+    ],
+)
+def test_auto_mode_skips_radiation_labels_declaring_kalpha2_stripped(label: str) -> None:
+    x, net, var = _arrays()
+    result = strip_kalpha2(
+        x, net, var, config=RadiationConfig(), metadata={"radiation": label}
+    )
+    assert result.applied is False
+    assert result.warnings == ("KALPHA2_ABSENT_OR_ALREADY_STRIPPED",)
+    np.testing.assert_array_equal(result.I1, net)
+
+
+def test_auto_mode_unstripped_label_is_not_treated_as_absent() -> None:
+    x, net, var = _arrays()
+    result = strip_kalpha2(
+        x,
+        net,
+        var,
+        config=RadiationConfig(),
+        metadata={
+            "radiation": "Cu Kα2 unstripped",
+            "k_alpha1_angstrom": 1.54056,
+            "k_alpha2_angstrom": 1.54439,
+        },
+    )
+    assert result.applied is True
+    assert result.warnings != ("KALPHA2_ABSENT_OR_ALREADY_STRIPPED",)

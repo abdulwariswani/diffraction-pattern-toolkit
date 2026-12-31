@@ -9,6 +9,7 @@ labelled comparisons, as specified in the Stage 3 blueprint.
 from __future__ import annotations
  
 from dataclasses import dataclass
+import re
 from typing import Any, Optional, Sequence
  
 import numpy as np
@@ -29,6 +30,12 @@ R_KA = CU_KALPHA_RATIO
 RHO_KA = DEFAULT_KALPHA2_INTENSITY_RATIO
 LAMBDA_KBETA1 = CU_KBETA1_WAVELENGTH_ANGSTROM
 A_LAB6 = LAB6_SRM_660C_A_ANGSTROM
+
+# Matches line-specific K-alpha2 tokens ("kα2", "ka2", "k alpha 2", "k-alpha2")
+# and stripped/removed wording, so labels like "Cu Kα2 stripped" count as
+# explicit absence while "unstripped" does not (word boundary required).
+_KA2_LINE_RE = re.compile(r"k\s*[-_]?\s*(?:alpha\s*|α\s*|a\s*)2(?![0-9])")
+_STRIPPED_WORD_RE = re.compile(r"\b(?:stripped|removed)\b")
  
  
 @dataclass
@@ -186,6 +193,10 @@ def strip_kalpha2(
         or mono_yes
         or "monochromatic" in radiation_description
         or "already stripped" in radiation_description
+        or (
+            _KA2_LINE_RE.search(radiation_description) is not None
+            and _STRIPPED_WORD_RE.search(radiation_description) is not None
+        )
     )
     explicit_presence = status in present_statuses or present_yes
 

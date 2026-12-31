@@ -33,6 +33,7 @@ _RADIATION_TUBE_RE = re.compile(
     r"(copper|cobalt|molybdenum|chromium|iron|silver|cu|co|mo|cr|fe|ag)(?=$|[^a-z]|k)"
 )
 _K_BETA_RE = re.compile(r"k\s*[-_]?\s*(?:beta|β|b)(?![a-z])")
+_K_ALPHA2_RE = re.compile(r"k\s*[-_]?\s*(?:alpha\s*|α\s*|a\s*)2(?![0-9])")
 _RADIATION_NAME_TO_SYMBOL: dict[str, str] = {
     "copper": "cu",
     "cobalt": "co",
@@ -49,6 +50,8 @@ def radiation_matches_tube(radiation: Any, tube: str) -> bool:
     if text in {"", "unknown", "none"}:
         return True
     if _K_BETA_RE.search(text):
+        return False
+    if _K_ALPHA2_RE.search(text):
         return False
     match = _RADIATION_TUBE_RE.match(text)
     if match is None:

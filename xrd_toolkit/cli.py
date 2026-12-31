@@ -566,7 +566,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="xrd-toolkit")
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init", help="Initialize calibration project")
-    init.add_argument("project"); init.add_argument("--tube", default="cu", choices=tuple(_TUBE_WAVELENGTHS))
+    init.add_argument("project"); init.add_argument("--tube", required=True, choices=tuple(_TUBE_WAVELENGTHS))
     init.add_argument("--standard", required=True); init.add_argument("--spec", required=True, choices=("lab6", "si640f")); init.add_argument("--a", type=float)
     kb = init.add_mutually_exclusive_group(); kb.add_argument("--kbeta-filtered", action="store_true"); kb.add_argument("--no-kbeta-filtered", action="store_true")
     init.add_argument("--quiet", action="store_true"); init.add_argument("--verbose", action="store_true")
