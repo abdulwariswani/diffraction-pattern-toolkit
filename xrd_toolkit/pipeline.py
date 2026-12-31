@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Mapping, Optional, Union
 
 from .background import BackgroundResult, estimate_background
@@ -12,6 +13,7 @@ from .config import (
     GateRegistry,
     IngestionConfig,
     MetadataConfig,
+    Provenance,
     ProvenanceEntry,
     ToolkitConfig,
 )
@@ -19,7 +21,7 @@ from .detection import DetectionResult, detect_peaks
 from .diagnostics import DiagnosticsResult, run_diagnostics
 from .export import ExportResult, export_csv_tables_and_roundtrip_assert
 from .fitting import FitResult, fit_profile_groups
-from .geometry import GeometryResult, compute_geometry
+from .geometry import GeometryResult, compute_geometry, resolve_wavelength_angstrom
 from .ingestion import ScanData, ingest_scan, verify_raw_integrity
 from .preprocessing import PreprocessedScan, apply_optional_roi_and_unit_conversion
 from .radiation_treatment import StripResult, stage2_net_variance, strip_kalpha2
@@ -68,10 +70,15 @@ def _build_standard_config(base_cfg: ToolkitConfig) -> ToolkitConfig:
     processing overrides, expected scan specs, or ROI bounds are never forced
     onto the calibration standard scan.
     """
+    spec = base_cfg.calibration.standard_spec
+    geometry = base_cfg.geometry
+    if spec is not None and spec.wavelength_angstrom is not None:
+        geometry = replace(geometry, wavelength_angstrom=float(spec.wavelength_angstrom))
     return replace(
         base_cfg,
         ingestion=IngestionConfig(),
         metadata=MetadataConfig(),
+        geometry=geometry,
         preprocessing=replace(base_cfg.preprocessing, sample_roi_deg=None),
     )
 
@@ -112,6 +119,12 @@ def _run_stages_1_to_3c(
         registry=registry,
     )
 
+    # Stage 3 can infer a doublet only when the primary wavelength was not supplied.
+    primary_wavelength, wavelength_source = resolve_wavelength_angstrom(
+        eff_cfg,
+        scan_data.metadata,
+        default_tube=eff_cfg.default_tube,
+    )
     net_var = stage2_net_variance(preproc_result.y_smp, bg_result)
     strip_result = strip_kalpha2(
         preproc_result.x_smp,
@@ -120,6 +133,9 @@ def _run_stages_1_to_3c(
         config=eff_cfg.radiation,
         metadata=dict(scan_data.metadata),
         registry=registry,
+        default_tube=eff_cfg.default_tube,
+        primary_wavelength=primary_wavelength,
+        wavelength_source=wavelength_source,
     )
 
     detection_result = detect_peaks(
@@ -286,7 +302,24 @@ def run_pipeline(
         calibration_result=cal_result,
         parsed_metadata=scan_data.metadata,
         registry=registry,
+        default_tube=eff_cfg.default_tube,
     )
+
+    # Record USER_ASSUMED provenance when geometry fell back to the default-tube
+    # wavelength (scan_data.provenance itself stays frozen/untouched).
+    effective_provenance = dict(provenance)
+    lam_src = geom_result.wavelength_source
+    if lam_src.startswith("assumed_") and lam_src.endswith("_default"):
+        tube_tag = lam_src[len("assumed_") : -len("_default")].upper()
+        effective_provenance["wavelength_angstrom"] = ProvenanceEntry(
+            field_name="wavelength_angstrom",
+            value=geom_result.wavelength_angstrom,
+            provenance=Provenance.USER_ASSUMED,
+            source_detail=(
+                f"Assumed {tube_tag} K-alpha-1 wavelength fallback "
+                "(no explicit, header, or parsed wavelength available)"
+            ),
+        )
 
     # --- Module 6a: Formal Validation (V1-V3, V5) & CorrelationDiagnosisReport ---
     diagnostics_result = run_diagnostics(
@@ -319,7 +352,7 @@ def run_pipeline(
 
     return PipelineResult(
         scan_data=scan_data,
-        provenance=provenance,
+        provenance=MappingProxyType(effective_provenance),
         preproc_result=preproc_result,
         bg_result=bg_result,
         strip_result=strip_result,

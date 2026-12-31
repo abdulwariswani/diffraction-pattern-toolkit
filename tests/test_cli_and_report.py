@@ -146,3 +146,26 @@ def test_cli_inspect_and_batch_include_miniflex_ras_and_asc(tmp_path: Path, caps
     monkeypatch.setattr(cli_mod, "_run_analyze", _fake_run_analyze)
     assert main(["batch", str(scan_dir), "--project", str(proj_dir), "--out", str(tmp_path / "batch_out")]) == 0
     assert seen == ["sample_a.ras", "sample_b.asc"]
+
+
+def test_summary_records_assumed_cu_wavelength_source(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from xrd_toolkit.cli import _summary
+
+    dummy_res = SimpleNamespace(
+        scan_data=SimpleNamespace(raw_sha256="abc", metadata={"scan_processing_status": "unknown"}),
+        geometry_result=SimpleNamespace(wavelength_angstrom=1.540593, wavelength_source="assumed_cu_default"),
+        fit_result=SimpleNamespace(sigma_validated=False, peaks=()),
+        registry=SimpleNamespace(to_dicts=lambda: []),
+        standard_registry=None,
+    )
+    summary = _summary(
+        dummy_res,
+        tmp_path / "bare.xy",
+        None,
+        None,
+        {"mode": "none"},
+        None,
+    )
+    assert summary["wavelength_source"] == "assumed_cu_default"
+    assert summary["wavelength_assumed"] is True

@@ -30,7 +30,7 @@ def test_auto_mode_skips_unknown_metadata_and_records_not_applicable() -> None:
     registry = GateRegistry(verbose=False)
 
     result = strip_kalpha2(
-        x, net, var, config=RadiationConfig(), metadata={}, registry=registry
+        x, net, var, config=RadiationConfig(), metadata={}, registry=registry, default_tube=None
     )
 
     assert result.applied is False
@@ -151,3 +151,32 @@ def test_radiation_config_validates_mode_and_wavelength_pair() -> None:
         RadiationConfig(kalpha2_mode="sometimes")
     with pytest.raises(ValueError, match="provided together"):
         RadiationConfig(lambda_kalpha1=1.54056)
+
+
+@pytest.mark.parametrize("label", ["Cu", "CuKa", "Cu-Ka", "Cu_Ka", "CuKα", "Copper"])
+def test_auto_mode_strips_all_cu_radiation_spellings(label: str) -> None:
+    x, net, var = _arrays()
+    result = strip_kalpha2(
+        x, net, var, config=RadiationConfig(), metadata={"radiation": label}
+    )
+    assert result.applied is True
+    assert "KALPHA2_ASSUMED_CU_DOUBLET" in result.warnings
+
+
+@pytest.mark.parametrize("label", ["Co", "Cobalt", "Mo", "Molybdenum", "Cr", "Fe", "Ag", "Synchrotron"])
+def test_auto_mode_never_strips_non_cu_radiation_with_cu_ratio(label: str) -> None:
+    x, net, var = _arrays()
+    result = strip_kalpha2(
+        x, net, var, config=RadiationConfig(), metadata={"radiation": label}
+    )
+    assert result.applied is False
+    assert result.warnings == ("KALPHA2_STATUS_UNKNOWN",)
+
+
+def test_auto_mode_does_not_infer_doublet_from_lone_legacy_kalpha2_wavelength() -> None:
+    x, net, var = _arrays()
+    result = strip_kalpha2(
+        x, net, var, config=RadiationConfig(), metadata={"lambda_kalpha2": 1.79285}
+    )
+    assert result.warnings == ("KALPHA2_STATUS_UNKNOWN",)
+    np.testing.assert_array_equal(result.I1, net)

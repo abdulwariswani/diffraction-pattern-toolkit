@@ -369,8 +369,8 @@ def test_calibrate_false_alarm_fast_path_matches_reference_across_regimes(
     var = np.full_like(x, max(g * bg_level, 1.0))
     rad_cfg = RadiationConfig(
         kalpha2_mode=kalpha2_mode,
-        lambda_kalpha1=1.54056,
-        lambda_kalpha2=1.54439,
+        lambda_kalpha1=1.540593,
+        lambda_kalpha2=1.544427,
     )
     strip_res = strip_kalpha2(x, net, var, config=rad_cfg)
     cfg = ToolkitConfig(
@@ -422,8 +422,8 @@ def test_calibrate_false_alarm_fast_path_matches_reference_across_regimes(
                 x_first_usable=strip_res.x_first_usable,
                 config=RadiationConfig(
                     kalpha2_mode="strip",
-                    lambda_kalpha1=1.54056,
-                    lambda_kalpha2=1.54439,
+                    lambda_kalpha1=1.540593,
+                    lambda_kalpha2=1.544427,
                 ),
             )
             i1, v1, valid = ref_strip.I1, ref_strip.V1, ref_strip.valid

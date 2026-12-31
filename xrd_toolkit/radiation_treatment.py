@@ -20,7 +20,9 @@ from .constants import (
     CU_KBETA1_WAVELENGTH_ANGSTROM,
     DEFAULT_KALPHA2_INTENSITY_RATIO,
     LAB6_SRM_660C_A_ANGSTROM,
+    TUBE_WAVELENGTHS_ANGSTROM,
     poisson_variance_floor,
+    radiation_matches_tube,
 )
 
 R_KA = CU_KALPHA_RATIO
@@ -114,6 +116,9 @@ def _linear2(xq: float, x: np.ndarray) -> tuple[int, np.ndarray]:
     return j, np.array([1.0 - t, t])
  
  
+_UNSET_TUBE: Any = object()
+
+
 def strip_kalpha2(
     x: Sequence[float],
     net: Sequence[float],
@@ -125,6 +130,9 @@ def strip_kalpha2(
     config: Optional[RadiationConfig] = None,
     metadata: Optional[dict[str, Any]] = None,
     registry: Optional[GateRegistry] = None,
+    default_tube: Any = _UNSET_TUBE,
+    primary_wavelength: Optional[float] = None,
+    wavelength_source: Optional[str] = None,
 ) -> StripResult:
     """Strip K-alpha-2 recursively in ascending 2θ order.
  
@@ -133,6 +141,9 @@ def strip_kalpha2(
     remain unchanged and are marked invalid. Variance propagation follows the
     blueprint and omits covariance between neighboring stripped points.
     Raises ValueError if the scan step is too coarse for the recursion.
+
+    ``wavelength_source`` is the source returned by the geometry resolver.
+    A primary wavelength supplied without a source is treated as explicit.
     """
     x, net, var = (np.array(a, dtype=float, copy=True) for a in (x, net, var))
     _validate_inputs(x, net, var)
@@ -180,15 +191,58 @@ def strip_kalpha2(
 
     wavelength_ratio = _resolve_wavelength_ratio(cfg, meta)
 
+    eff_default_tube = (
+        default_tube
+        if default_tube is not _UNSET_TUBE
+        else (getattr(config, "default_tube", "cu") if config is not None else "cu")
+    )
+    if eff_default_tube is not None:
+        eff_default_tube = str(eff_default_tube).strip().lower()
+        if eff_default_tube not in TUBE_WAVELENGTHS_ANGSTROM:
+            raise ValueError(
+                f"default_tube must be one of {sorted(TUBE_WAVELENGTHS_ANGSTROM)} or None; "
+                f"got {eff_default_tube!r}."
+            )
+    if primary_wavelength is not None and (
+        not np.isfinite(float(primary_wavelength)) or float(primary_wavelength) <= 0.0
+    ):
+        raise ValueError("primary_wavelength must be finite and > 0 when provided.")
+
+    if wavelength_source is None:
+        wavelength_source = "none" if primary_wavelength is None else "explicit"
+
     skip_reason: Optional[str] = None
     mode_used = "rachinger_4pt"
+    assumed_doublet_warning: Optional[str] = None
     if mode == "off":
         skip_reason, mode_used = "KALPHA2_DISABLED_BY_CONFIG", "off"
     elif mode == "auto":
         if explicit_absence:
             skip_reason, mode_used = "KALPHA2_ABSENT_OR_ALREADY_STRIPPED", "auto_skipped"
         elif not explicit_presence and wavelength_ratio is None:
-            skip_reason, mode_used = "KALPHA2_STATUS_UNKNOWN", "auto_skipped"
+            has_wavelength_metadata = any(
+                meta.get(key) is not None
+                for key in (
+                    "wavelength_angstrom",
+                    "k_alpha1_angstrom",
+                    "k_alpha2_angstrom",
+                    "lambda_kalpha1",
+                    "lambda_kalpha2",
+                )
+            )
+            if (
+                eff_default_tube is not None
+                and not has_wavelength_metadata
+                and wavelength_source in {"none", f"assumed_{eff_default_tube}_default"}
+                and radiation_matches_tube(meta.get("radiation"), eff_default_tube)
+            ):
+                tube_lam1, tube_lam2, _ = TUBE_WAVELENGTHS_ANGSTROM[eff_default_tube]
+                wavelength_ratio = float(tube_lam2) / float(tube_lam1)
+                if r is None:
+                    ratio = wavelength_ratio
+                assumed_doublet_warning = f"KALPHA2_ASSUMED_{eff_default_tube.upper()}_DOUBLET"
+            else:
+                skip_reason, mode_used = "KALPHA2_STATUS_UNKNOWN", "auto_skipped"
 
     if skip_reason is not None:
         active_registry.gate(
@@ -225,7 +279,7 @@ def strip_kalpha2(
     prep = _prepare_kalpha2_4pt_stencils(
         x,
         rho=rho,
-        r=r,
+        r=r if r is not None else wavelength_ratio,
         x_first_usable=x_first_usable,
         config=cfg,
         metadata=meta,
@@ -266,7 +320,12 @@ def strip_kalpha2(
         vlinear[i] = var[i] + rho_sq * float(np.dot(prep.w2_sq_arr[k], vlinear[j2 : j2 + 2]))
 
     first = float(x[np.flatnonzero(prep.valid)[0]]) if prep.valid.any() else float("nan")
-    warnings = () if prep.shift_is_integer else ("NON_INTEGER_KALPHA2_V1_APPROX",)
+    warnings_list: list[str] = []
+    if not prep.shift_is_integer:
+        warnings_list.append("NON_INTEGER_KALPHA2_V1_APPROX")
+    if assumed_doublet_warning is not None:
+        warnings_list.append(assumed_doublet_warning)
+    warnings = tuple(warnings_list)
     active_registry.gate(
         "Q3_KALPHA2", "Kα₂ stripping applicability", mode_used,
         "uniform grid and resolvable Kα₁/Kα₂ shift", True,

@@ -41,8 +41,8 @@ def _write_synthetic_xy(
     bg_level: float = 120.0,
     header_lines: list[str] | None = None,
     kalpha2_ratio: float = 0.0,
-    lambda_ka1: float = 1.54056,
-    lambda_ka2: float = 1.54439,
+    lambda_ka1: float = 1.540593,
+    lambda_ka2: float = 1.544427,
 ) -> Path:
     rng = np.random.default_rng(seed)
     x = np.arange(x_min, x_max + 0.5 * step, step)
@@ -79,7 +79,7 @@ def _write_synthetic_xy(
     return path
 
 
-def _lab6_standard_spec(n_lines: int = 5, wavelength: float = 1.54056) -> StandardSpec:
+def _lab6_standard_spec(n_lines: int = 5, wavelength: float = 1.540593) -> StandardSpec:
     a = 4.15689
     hkls = ("100", "110", "111", "200", "210")[:n_lines]
     d_vals = tuple(a / math.sqrt(sum(int(c) ** 2 for c in hkl)) for hkl in hkls)
@@ -96,12 +96,13 @@ def test_run_pipeline_in_memory_without_calibration_or_export(tmp_path: Path) ->
         tmp_path / "sample.xy",
         header_lines=[
             "# Scan: raw",
-            "# Wavelength: 1.54056",
+            "# Wavelength: 1.540593",
             "# Intensity units: counts",
         ],
     )
     cfg = ToolkitConfig(
         background=BackgroundConfig(snip_bias_trials=4),
+        default_tube=None,
         detection=DetectionConfig(
             snr_threshold=None,
             n_sim=30,
@@ -129,7 +130,7 @@ def test_run_pipeline_in_memory_without_calibration_or_export(tmp_path: Path) ->
     assert res.registry.get("Q6_GEOMETRY").status == "PASS"
 
     assert res.geometry_result.d_computed is True
-    assert res.geometry_result.wavelength_angstrom == pytest.approx(1.54056)
+    assert res.geometry_result.wavelength_angstrom == pytest.approx(1.540593)
     assert res.geometry_result.zero_shift_deg is None
     assert len(res.fit_result.peaks) == 2
     assert res.fit_result.sigma_validated is True
@@ -180,9 +181,9 @@ def test_run_pipeline_registry_isolation_across_runs(tmp_path: Path) -> None:
 def test_external_standard_calibration_isolates_registries_and_updates_m4(
     tmp_path: Path,
 ) -> None:
-    spec = _lab6_standard_spec(5, wavelength=1.54056)
+    spec = _lab6_standard_spec(5, wavelength=1.540593)
     ref_angles = tuple(
-        math.degrees(2.0 * math.asin(1.54056 / (2.0 * d)))
+        math.degrees(2.0 * math.asin(1.540593 / (2.0 * d)))
         for d in spec.reference_d_angstrom  # type: ignore[union-attr]
     )
     true_zero = 0.04
@@ -205,7 +206,7 @@ def test_external_standard_calibration_isolates_registries_and_updates_m4(
         peak_heights=(1500.0, 2200.0, 1800.0, 1400.0, 1600.0),
         peak_fwhms=std_fwhms,
         peak_etas=(0.5, 0.5, 0.5, 0.5, 0.5),
-        header_lines=["# Scan: raw", "# Wavelength: 1.54056", "# Intensity units: counts"],
+        header_lines=["# Scan: raw", "# Wavelength: 1.540593", "# Intensity units: counts"],
     )
     # Sample has ROI (32, 60) which would chop off LaB6 (100) at ~21.3 deg if leaked.
     sample_path = _write_synthetic_xy(
@@ -218,14 +219,15 @@ def test_external_standard_calibration_isolates_registries_and_updates_m4(
         peak_heights=(1000.0, 800.0),
         peak_fwhms=(0.25, 0.28),
         peak_etas=(0.4, 0.5),
-        header_lines=["# Scan: raw", "# Wavelength: 1.54056", "# Intensity units: counts"],
+        header_lines=["# Scan: raw", "# Wavelength: 1.540593", "# Intensity units: counts"],
     )
 
     cfg = ToolkitConfig(
         preprocessing=PreprocessingConfig(sample_roi_deg=(32.0, 60.0)),
         background=BackgroundConfig(snip_bias_trials=4),
+        default_tube=None,
         detection=DetectionConfig(snr_threshold=4.5),
-        geometry=GeometryConfig(wavelength_angstrom=1.54056),
+        geometry=GeometryConfig(wavelength_angstrom=1.540593),
         calibration=CalibrationConfig(standard_path=str(std_path), standard_spec=spec),
         verbose_gates=False,
     )
@@ -262,9 +264,9 @@ def test_external_standard_calibration_isolates_registries_and_updates_m4(
 def test_sample_processing_status_override_does_not_leak_to_standard_scan(
     tmp_path: Path,
 ) -> None:
-    spec = _lab6_standard_spec(3, wavelength=1.54056)
+    spec = _lab6_standard_spec(3, wavelength=1.540593)
     ref_angles = tuple(
-        math.degrees(2.0 * math.asin(1.54056 / (2.0 * d)))
+        math.degrees(2.0 * math.asin(1.540593 / (2.0 * d)))
         for d in spec.reference_d_angstrom  # type: ignore[union-attr]
     )
     std_path = _write_synthetic_xy(
@@ -282,7 +284,7 @@ def test_sample_processing_status_override_does_not_leak_to_standard_scan(
     sample_path = _write_synthetic_xy(
         tmp_path / "sample_smoothed.xy",
         seed=302,
-        header_lines=["# Wavelength: 1.54056"],
+        header_lines=["# Wavelength: 1.540593"],
     )
 
     cfg = ToolkitConfig(
@@ -316,8 +318,8 @@ def test_auto_detection_calibration_mirrors_kalpha2_stripping(tmp_path: Path) ->
         kalpha2_ratio=0.5,
         header_lines=[
             "# Scan: raw",
-            "# K-alpha1: 1.54056",
-            "# K-alpha2: 1.54439",
+            "# K-alpha1: 1.540593",
+            "# K-alpha2: 1.544427",
             "# Intensity units: counts",
         ],
     )
@@ -351,7 +353,7 @@ def test_run_pipeline_with_injected_calibration(tmp_path: Path) -> None:
 
     scan = _write_synthetic_xy(
         tmp_path / "cached-cal.xy",
-        header_lines=["# Scan: raw", "# Wavelength: 1.54056", "# Intensity units: counts"],
+        header_lines=["# Scan: raw", "# Wavelength: 1.540593", "# Intensity units: counts"],
     )
     cached = SimpleNamespace(
         calibrated=True,
@@ -369,7 +371,7 @@ def test_run_pipeline_with_injected_calibration(tmp_path: Path) -> None:
     result = run_pipeline(scan, config=ToolkitConfig(
         background=BackgroundConfig(snip_bias_trials=2),
         detection=DetectionConfig(snr_threshold=4.5),
-        geometry=GeometryConfig(wavelength_angstrom=1.54056),
+        geometry=GeometryConfig(wavelength_angstrom=1.540593),
         verbose_gates=False,
     ), calibration_result=cached)
     assert result.standard_registry is None
@@ -387,3 +389,139 @@ def test_run_pipeline_rejects_both_injected_and_enabled(tmp_path: Path) -> None:
     injected = SimpleNamespace(calibrated=False, warnings=(), matched_peaks=())
     with pytest.raises(ValueError, match="Cannot pass both calibration_result"):
         run_pipeline(scan, config=cfg, calibration_result=injected)
+
+def test_headerless_scan_defaults_to_cu_and_strips_kalpha2(tmp_path: Path) -> None:
+    """Headerless 6-line Cu Kα1/Kα2 scan with bare ToolkitConfig() must strip Kα2 and compute d."""
+    from xrd_toolkit import Provenance
+
+    scan_path = _write_synthetic_xy(
+        tmp_path / "headerless_6lines.xy",
+        seed=505,
+        x_min=20.0,
+        x_max=105.0,
+        step=0.02,
+        peak_centers=(25.0, 35.0, 50.0, 65.0, 80.0, 95.0),
+        peak_heights=(1500.0, 1800.0, 2000.0, 1800.0, 1600.0, 1400.0),
+        peak_fwhms=(0.12, 0.12, 0.12, 0.12, 0.12, 0.12),
+        peak_etas=(0.4, 0.4, 0.4, 0.4, 0.4, 0.4),
+        kalpha2_ratio=0.5,
+        lambda_ka1=1.540593,
+        lambda_ka2=1.544427,
+        header_lines=None,
+    )
+
+    res = run_pipeline(scan_path, config=ToolkitConfig(verbose_gates=False))
+
+    assert res.strip_result.applied is True
+    assert "KALPHA2_ASSUMED_CU_DOUBLET" in res.strip_result.warnings
+    assert "WAVELENGTH_ASSUMED_CU_FALLBACK" in res.geometry_result.warnings
+    assert res.geometry_result.d_computed is True
+    assert res.geometry_result.wavelength_angstrom == pytest.approx(1.540593)
+    assert res.provenance["wavelength_angstrom"].provenance == Provenance.USER_ASSUMED
+    assert len(res.fit_result.peaks) == 6
+    assert all(p.d_spacing_angstrom is not None for p in res.geometry_result.peaks)
+
+
+def test_explicit_non_cu_geometry_wavelength_prevents_cu_kalpha2_stripping(tmp_path: Path) -> None:
+    """GeometryConfig(wavelength_angstrom=Co) on a headerless Co scan must not trigger Cu stripping."""
+    co_ka1, co_ka2 = 1.78897, 1.79285
+    co_scan = _write_synthetic_xy(
+        tmp_path / "co_headerless.xy",
+        seed=701,
+        x_min=35.0,
+        x_max=100.0,
+        step=0.02,
+        peak_centers=(45.0, 60.0, 75.0, 90.0),
+        peak_heights=(1500.0, 1800.0, 1600.0, 1400.0),
+        peak_fwhms=(0.20, 0.20, 0.20, 0.20),
+        peak_etas=(0.4, 0.4, 0.4, 0.4),
+        kalpha2_ratio=0.5,
+        lambda_ka1=co_ka1,
+        lambda_ka2=co_ka2,
+        header_lines=None,
+    )
+    cfg = ToolkitConfig(
+        geometry=GeometryConfig(wavelength_angstrom=co_ka1),
+        verbose_gates=False,
+    )
+    res = run_pipeline(co_scan, config=cfg)
+
+    assert res.geometry_result.wavelength_angstrom == pytest.approx(co_ka1)
+    assert res.geometry_result.wavelength_source == "explicit"
+    assert res.strip_result.applied is False
+    assert "KALPHA2_STATUS_UNKNOWN" in res.strip_result.warnings
+    assert res.registry.get("Q6_GEOMETRY").criterion == "explicit or parsed wavelength"
+
+
+def test_single_default_tube_none_opts_out_of_both_stripping_and_geometry(tmp_path: Path) -> None:
+    """A single ToolkitConfig(default_tube=None) disables both Cu Kα2 and Cu d-spacing fallback."""
+    bare_scan = _write_synthetic_xy(
+        tmp_path / "bare_optout.xy",
+        seed=702,
+        x_min=35.0,
+        x_max=80.0,
+        step=0.02,
+        peak_centers=(45.0, 65.0),
+        peak_heights=(1200.0, 1000.0),
+        peak_fwhms=(0.20, 0.20),
+        peak_etas=(0.4, 0.4),
+        header_lines=None,
+    )
+    res = run_pipeline(bare_scan, config=ToolkitConfig(default_tube=None, verbose_gates=False))
+
+    assert res.strip_result.applied is False
+    assert res.geometry_result.d_computed is False
+    assert res.geometry_result.wavelength_angstrom is None
+    assert res.registry.get("Q6_GEOMETRY").criterion == "explicit or parsed wavelength"
+
+
+@pytest.mark.parametrize(
+    ("header", "explicit_wavelength", "wavelength_source"),
+    [
+        ("# Radiation: Cu Kβ", None, "none"),
+        ("# Radiation: CuKb", None, "none"),
+        ("# K-alpha2: 1.79285", None, "assumed_cu_default"),
+        ("# Wavelength: 1.540593", None, "parsed"),
+        (None, 1.540593, "explicit"),
+    ],
+)
+def test_auto_stripping_skips_when_scan_does_not_support_default_doublet(
+    tmp_path: Path, header: str | None, explicit_wavelength: float | None, wavelength_source: str
+) -> None:
+    scan = _write_synthetic_xy(tmp_path / "scan.xy", header_lines=[header] if header else None)
+    cfg = ToolkitConfig(
+        geometry=GeometryConfig(wavelength_angstrom=explicit_wavelength),
+        detection=DetectionConfig(snr_threshold=4.5),
+        verbose_gates=False,
+    )
+
+    res = run_pipeline(scan, config=cfg)
+
+    assert res.geometry_result.wavelength_source == wavelength_source
+    assert res.geometry_result.d_computed is (wavelength_source != "none")
+    assert not res.strip_result.applied
+    assert res.strip_result.warnings == ("KALPHA2_STATUS_UNKNOWN",)
+
+
+def test_headerless_standard_wavelength_is_used_only_for_standard(tmp_path: Path) -> None:
+    standard = _write_synthetic_xy(tmp_path / "standard.xy")
+    sample = _write_synthetic_xy(tmp_path / "sample.xy", kalpha2_ratio=0.5)
+    cfg = ToolkitConfig(
+        calibration=CalibrationConfig(
+            standard_path=str(standard),
+            standard_spec=StandardSpec(
+                name="Co standard",
+                reference_two_theta_deg=(35.0, 52.0),
+                wavelength_angstrom=1.78897,
+            ),
+        ),
+        detection=DetectionConfig(snr_threshold=4.5),
+        verbose_gates=False,
+    )
+
+    res = run_pipeline(sample, config=cfg)
+
+    assert res.calibration_result.calibrated
+    assert res.standard_registry.get("Q3_KALPHA2").status == "NOT_APPLICABLE"
+    assert "KALPHA2_ASSUMED_CU_DOUBLET" in res.strip_result.warnings
+    assert res.geometry_result.wavelength_source == "assumed_cu_default"

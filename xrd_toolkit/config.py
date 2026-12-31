@@ -8,7 +8,7 @@ from enum import Enum
 import threading
 from typing import Any, Mapping, Optional, Tuple
 
-from .constants import DEFAULT_KALPHA2_INTENSITY_RATIO
+from .constants import DEFAULT_KALPHA2_INTENSITY_RATIO, TUBE_WAVELENGTHS_ANGSTROM
 
 SCHEMA_VERSION: str = "1.1.0"
 
@@ -614,6 +614,7 @@ class ToolkitConfig:
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
     diagnostics: DiagnosticsConfig = field(default_factory=DiagnosticsConfig)
     export: ExportConfig = field(default_factory=ExportConfig)
+    default_tube: Optional[str] = "cu"
     schema_version: str = SCHEMA_VERSION
     verbose_gates: bool = True
 
@@ -632,6 +633,14 @@ class ToolkitConfig:
         self.calibration.validate()
         self.diagnostics.validate()
         self.export.validate()
+        if (
+            self.default_tube is not None
+            and self.default_tube.lower() not in TUBE_WAVELENGTHS_ANGSTROM
+        ):
+            raise ValueError(
+                f"default_tube must be one of {sorted(TUBE_WAVELENGTHS_ANGSTROM)} or None; "
+                f"got {self.default_tube!r}."
+            )
         if not self.schema_version or not isinstance(self.schema_version, str):
             raise ValueError("ToolkitConfig.schema_version must be a non-empty string.")
 
