@@ -114,7 +114,7 @@ def compute_detection_noise_scale(
     bg_result: Any, config: Optional[Any] = None
 ) -> tuple[float, bool]:
     """Return a guarded detection-only g scale without changing Stage 2 values."""
-    g_stage2 = max(float(getattr(bg_result, "g", 1.0)), 1e-12)
+    g_stage2 = max(float(getattr(bg_result, "g", 1.0)), 1e-30)
     corr = _correlation_result(bg_result)
     g_point_value = _corr_value(corr, "g_point")
     g_point = (
@@ -284,7 +284,7 @@ def _apply_prepared_sg(
     sg_plan: _PreparedSGKernel,
 ) -> tuple[np.ndarray, np.ndarray]:
     if not sg_plan.use_sg:
-        return signal.copy(), np.sqrt(np.maximum(variance, 1e-12))
+        return signal.copy(), np.sqrt(np.maximum(variance, 1e-30))
     assert sg_plan.window is not None
     signal_windows = np.lib.stride_tricks.sliding_window_view(signal, sg_plan.window)
     variance_windows = np.lib.stride_tricks.sliding_window_view(variance, sg_plan.window)
@@ -306,7 +306,7 @@ def _apply_prepared_sg(
         var_valid = white_values[sg_plan.valid_windows]
     y_smooth[sg_plan.centres_valid] = y_values[sg_plan.valid_windows]
     var_white[sg_plan.centres_valid] = var_valid
-    return y_smooth, np.sqrt(np.maximum(var_white, 1e-12))
+    return y_smooth, np.sqrt(np.maximum(var_white, 1e-30))
 
 
 def _masked_sg(
@@ -499,13 +499,13 @@ def _prepare_detection(
         warnings.append(window_warning)
     if guard_active:
         warnings.append("DETECTION_NOISE_SCALE_BIAS_GUARDED")
-    g_point = max(float(getattr(bg_result, "g", 1.0)), 1e-12)
+    g_point = max(float(getattr(bg_result, "g", 1.0)), 1e-30)
     v_det = variance * (g_det / g_point) if guard_active else variance.copy()
     corr = _correlation_result(bg_result)
 
     if window is None:
         y_smooth = signal.copy()
-        sigma_sm = np.sqrt(np.maximum(v_det, 1e-12))
+        sigma_sm = np.sqrt(np.maximum(v_det, 1e-30))
         smooth_valid = valid.copy()
     else:
         y_smooth, sigma_sm, smooth_valid = _masked_sg(
@@ -776,7 +776,7 @@ def calibrate_false_alarm(
     w_min = resolve_w_min_deg(config, dx)
     window, _ = derive_sg_window(config, w_min, dx, len(x), uniform)
     g_det, guard_active = compute_detection_noise_scale(stage2_result, config)
-    g_point = max(float(getattr(stage2_result, "g", 1.0)), 1e-12)
+    g_point = max(float(getattr(stage2_result, "g", 1.0)), 1e-30)
     g_scale = g_det / g_point
     corr = _correlation_result(stage2_result)
     prominence_floor = float(cfg.prominence_snr_threshold)

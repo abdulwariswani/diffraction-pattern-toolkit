@@ -24,6 +24,7 @@ from .constants import (
     poisson_variance_floor,
     radiation_indicates_kalpha2_removal,
     radiation_matches_tube,
+    resolve_intensity_floor,
 )
 
 R_KA = CU_KALPHA_RATIO
@@ -613,7 +614,12 @@ def stage2_net_variance(raw_counts: Sequence[float], stage2: Any) -> np.ndarray:
     g = float(stage2.diagnostics["g"])
     if g <= 0 or not np.isfinite(g):
         raise ValueError("Stage 2 dispersion factor g must be positive and finite.")
-    return poisson_variance_floor(raw, g) + np.maximum(var_background, 0.0)
+    diag = getattr(stage2, "diagnostics", None)
+    if isinstance(diag, dict) and "intensity_floor" in diag:
+        floor = float(diag["intensity_floor"])
+    else:
+        floor = 1.0 if g >= 1.0 else resolve_intensity_floor(raw, g)
+    return poisson_variance_floor(raw, g, floor=floor) + np.maximum(var_background, 0.0)
  
  
 def gaussian(x: np.ndarray, amp: float, centre: float,
@@ -632,7 +638,7 @@ def fit_peak(x: Sequence[float], y: Sequence[float], var: Sequence[float],
     xw, yw, vw = x[use], y[use], var[use]
     if len(xw) < 6:
         return {"success": False, "error": "Fewer than six valid points in fit window."}
-    p0 = [max(float(np.ptp(yw)), 1.0), float(xw[np.argmax(yw)]),
+    p0 = [max(float(np.ptp(yw)), 1e-12), float(xw[np.argmax(yw)]),
           min(2.0 * half_window * 0.4, 0.5), float(np.min(yw))]
     bounds = ([0.0, x0 - half_window, min(0.01, half_window / 4), -np.inf],
               [np.inf, x0 + half_window, 2.0 * half_window, np.inf])

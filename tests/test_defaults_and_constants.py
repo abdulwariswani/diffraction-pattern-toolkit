@@ -248,3 +248,57 @@ def test_v1_config_json_migrates_legacy_defaults_on_load(tmp_path) -> None:
     )
     assert fresh.project_schema_version == PROJECT_SCHEMA_VERSION == "2"
     assert json.loads((proj_dir / "config.json").read_text(encoding="utf-8"))["schema_version"] == "1"
+
+
+
+def test_scaled_intensity_pipeline_preserves_stage3_stage4_and_cps_conversion(tmp_path) -> None:
+    """Bug 13: Scaled data preserves Stage 3-5 detection, and cps+time converts cleanly."""
+    from xrd_toolkit import (
+        DetectionConfig,
+        PreprocessingConfig,
+        RadiationConfig,
+        apply_optional_roi_and_unit_conversion,
+        compute_background,
+        detect_peaks,
+        fit_profile_groups,
+        ingest_scan,
+        strip_kalpha2,
+    )
+
+    rng = np.random.default_rng(42)
+    x = np.arange(20.0, 80.0 + 1e-9, 0.02)
+    bg = 120.0 + 30.0 * ((2.0 * x - 100.0) / 60.0)
+    peaks = np.zeros_like(x)
+    for c_p, h, gm in ((30.0, 800.0, 0.25), (45.0, 1500.0, 0.28), (62.0, 600.0, 0.30)):
+        z = (x - c_p) / gm
+        peaks += h * (0.5 / (1.0 + 4.0 * z * z) + 0.5 * np.exp(-4.0 * math.log(2.0) * z * z))
+    y_counts = rng.poisson(bg + peaks).astype(float)
+    y_norm = y_counts / float(np.max(y_counts))
+
+    bg_c = compute_background(x, y_counts, config=BackgroundConfig(snip_bias_trials=4))
+    bg_n = compute_background(x, y_norm, config=BackgroundConfig(snip_bias_trials=4))
+
+    nv_c = stage2_net_variance(y_counts, bg_c)
+    nv_n = stage2_net_variance(y_norm, bg_n)
+    st_c = strip_kalpha2(x, bg_c.net, nv_c, config=RadiationConfig(kalpha2_mode="off"))
+    st_n = strip_kalpha2(x, bg_n.net, nv_n, config=RadiationConfig(kalpha2_mode="off"))
+    det_c = detect_peaks(x, st_c.I1, st_c.V1, st_c.valid, bg_c, config=DetectionConfig(snr_threshold=5.0))
+    det_n = detect_peaks(x, st_n.I1, st_n.V1, st_n.valid, bg_n, config=DetectionConfig(snr_threshold=5.0))
+
+    assert bg_n.q2["passed"] is True
+    assert det_n.n_peaks == det_c.n_peaks and det_n.n_peaks >= 3
+    fit_n = fit_profile_groups(x, st_n.I1, st_n.V1, st_n.valid, det_n.candidates, bg_n, st_n)
+    assert len(fit_n.peaks) == det_n.n_peaks
+
+    # Confirmed cps + time_per_step converts back to counts cleanly before Stage 2.
+    cps_path = tmp_path / "cps_scan.xy"
+    lines = ["# Intensity units: cps", "# Time per step: 0.5 s"] + [
+        f"{xi:.4f}\t{yi / 0.5:.17g}" for xi, yi in zip(x, y_counts)
+    ]
+    cps_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    scan = ingest_scan(cps_path)
+    prep = apply_optional_roi_and_unit_conversion(
+        scan, PreprocessingConfig(target_intensity_units="counts")
+    )
+    assert prep.unit_conversion_applied is True
+    np.testing.assert_allclose(prep.y_smp, y_counts, rtol=1e-12)

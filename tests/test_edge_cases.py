@@ -156,7 +156,7 @@ def test_roi_and_cps_to_counts_conversion_preserves_raw_integrity(tmp_path: Path
     rng = np.random.default_rng(456)
     x = np.arange(20.0, 60.0, 0.02)
     counts = 100.0 + 900.0 * np.exp(-0.5 * ((x - 40.0) / 0.14) ** 2)
-    y_counts = np.maximum(rng.normal(counts, np.sqrt(counts)), 0.0)
+    y_counts = np.maximum(rng.normal(counts, 0.9 * np.sqrt(counts)), 0.0)
     y_cps = y_counts / 0.5
 
     scan_path = tmp_path / "cps.asc"
@@ -181,6 +181,10 @@ def test_roi_and_cps_to_counts_conversion_preserves_raw_integrity(tmp_path: Path
     assert res.preproc_result.roi_applied is True
     assert res.preproc_result.unit_conversion_applied is True
     assert res.preproc_result.intensity_units == "counts"
+    assert res.scan_data.metadata["intensity_units"] == "cps"
+    assert res.provenance["intensity_units"].value == "cps"
+    assert res.bg_result.diagnostics["intensity_floor"] < 1.0
+    assert "NON_COUNT_INTENSITY_SCALE_DETECTED" not in res.bg_result.diagnostics["warnings"]
     assert res.scan_data.raw_x.shape == x.shape
     np.testing.assert_allclose(res.scan_data.raw_y, y_cps)
     verify_raw_integrity(res.scan_data)

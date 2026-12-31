@@ -340,6 +340,80 @@ class TestRefactorGeneralizationRequirements:
         assert res.correlation.l_corr_steps > 15
         assert res.diagnostics["g_smoothing_corrected"] is False
 
+    @pytest.mark.parametrize(
+        ("units", "scale", "warn"),
+        [("counts", 1.0, False), ("unknown", 1.0, False), ("unknown", 0.99, False), ("cps", 1.0, True)],
+    )
+    def test_low_count_dispersion_warning_uses_scale_evidence(
+        self, units: str, scale: float, warn: bool
+    ) -> None:
+        x = np.linspace(20.0, 80.0, 1200)
+        y = np.random.default_rng(0).poisson(1.0, size=len(x))
+        res = compute_background(
+            x,
+            y * scale,
+            config=BackgroundConfig(method="chebyshev", candidate_orders=(0,), snip_bias_trials=0),
+            metadata={"intensity_units": units},
+        )
+
+        assert np.median(y) == 1.0
+        assert res.diagnostics["intensity_floor"] < 1.0
+        assert ("NON_COUNT_INTENSITY_SCALE_DETECTED" in res.diagnostics["warnings"]) == warn
+
+    def test_scaled_intensities_estimate_g_snip_zero_constant_and_warning(self) -> None:
+        from xrd_toolkit.constants import poisson_variance_floor, resolve_intensity_floor
+
+        x, y_counts, _ = _make_synthetic_scan(seed=61, n_pts=1200)
+        factor = 1.0 / float(np.max(y_counts))
+        y_norm = y_counts * factor
+        y_tiny = y_counts * 1e-6
+
+        # 1. Scaling invariance of estimate_g (with and without peaks, matching PR #9).
+        g_raw = estimate_g(x, y_counts)
+        g_norm = estimate_g(x, y_norm)
+        g_tiny = estimate_g(x, y_tiny)
+        assert g_norm == pytest.approx(g_raw * factor, rel=1e-4)
+        assert g_tiny == pytest.approx(g_raw * 1e-6, rel=1e-4)
+
+        # 2. Boundary scales (y_max = 1.0 and 1e-6): Q2 passes, 3 peaks preserved, warning emitted.
+        res_raw = compute_background(x, y_counts, config=BackgroundConfig(snip_bias_trials=4))
+        for fac, y_scaled in ((factor, y_norm), (1e-6, y_tiny)):
+            res_s = compute_background(x, y_scaled, config=BackgroundConfig(snip_bias_trials=4))
+            assert res_s.q2["passed"] is True
+            assert res_s.diagnostics["peak_detection"]["accepted_count"] == res_raw.diagnostics["peak_detection"]["accepted_count"] == 3
+            assert "NON_COUNT_INTENSITY_SCALE_DETECTED" in res_s.diagnostics["warnings"]
+            assert res_s.diagnostics["intensity_floor"] < 1.0
+            np.testing.assert_allclose(res_s.background / fac, res_raw.background, rtol=1e-4)
+
+        # 3. SNIP scale-equivariance: LLS operates at count scale when sub-count-scaled.
+        res_snip_raw = compute_background(x, y_counts, config=BackgroundConfig(method="snip", snip_bias_trials=4))
+        res_snip_tiny = compute_background(x, y_tiny, config=BackgroundConfig(method="snip", snip_bias_trials=4))
+        assert res_snip_tiny.diagnostics["snip_scale"] == pytest.approx(res_snip_tiny.diagnostics["intensity_floor"])
+        assert res_snip_tiny.q2["passed"] == res_snip_raw.q2["passed"]
+        np.testing.assert_allclose(res_snip_tiny.snip_background / 1e-6, res_snip_raw.snip_background, rtol=1e-2)
+        np.testing.assert_allclose(res_snip_tiny.snip_var_background / 1e-12, res_snip_raw.snip_var_background, rtol=1e-2)
+
+        # 4. All-zeros and constant sub-unit arrays produce finite positive variance (no NaN / ZeroDivisionError).
+        for const_val in (0.0, 0.5, 1e-6):
+            res_const = compute_background(
+                np.linspace(20.0, 30.0, 40),
+                np.full(40, const_val),
+                config=BackgroundConfig(snip_bias_trials=2),
+            )
+            assert np.all(np.isfinite(res_const.background))
+            assert np.all(np.isfinite(res_const.var_background))
+            assert np.all(res_const.var_background > 0.0)
+            assert resolve_intensity_floor(np.full(40, const_val), 0.0) > 0.0
+
+        # 5. Exact c^2 variance floor at y = 0.5*c and y = c.
+        c = 1e-3
+        f = resolve_intensity_floor(np.array([0.5 * c, c, 1.0]), c)
+        assert f == pytest.approx(c)
+        np.testing.assert_allclose(
+            poisson_variance_floor(np.array([0.0, 0.5 * c, c, 100.0 * c]), c, floor=f),
+            np.array([c * c, c * c, c * c, 100.0 * c * c]),
+        )
+
 
 class TestMetadataGatedKBetaMasking:
     def test_sensitivity_table_clamps_snip_variant_to_maximum_window(self) -> None:

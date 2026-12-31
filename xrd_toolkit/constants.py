@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -74,9 +75,35 @@ def radiation_matches_tube(radiation: Any, tube: str) -> bool:
     return _RADIATION_NAME_TO_SYMBOL.get(token, token) == tube.strip().lower()
 
 
-def poisson_variance_floor(counts: Any, g: float) -> np.ndarray:
-    """Shared counting-noise variance floor: max(g * max(counts, 1.0), 1.0)."""
+def resolve_intensity_floor(counts: Any, g: float) -> float:
+    """Resolve the intensity scale corresponding to ~1 effective count.
+
+    Preserves 1.0 for raw-count or upscaled data (``g >= 1.0``), and scales
+    down with ``g`` for normalized/rescaled intensities (``g < 1.0``) so
+    variance floors do not clamp sub-unit signals to 1.0. Because
+    :func:`poisson_variance_floor` applies ``max(g * max(counts, f), f**2)``,
+    the resulting variance floor is ``f**2`` (exact ``c**2`` when ``g_raw=1``,
+    and bounded below by ``1e-30`` on non-zero data or ``1e-12`` on all-zero
+    arrays to prevent zero-division).
+    """
+    arr = np.asarray(counts, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    y_max = float(np.max(finite)) if finite.size else 0.0
+    g_val = float(g)
+    g_pos = max(g_val, 0.0) if math.isfinite(g_val) else 0.0
+    if not math.isfinite(y_max) or y_max <= 0.0:
+        return min(1.0, max(g_pos, 1e-12))
+    return min(1.0, max(g_pos, 1e-12 * y_max, 1e-30))
+
+
+def poisson_variance_floor(
+    counts: Any, g: float, *, floor: float = 1.0
+) -> np.ndarray:
+    """Shared counting-noise variance floor: max(g * max(counts, floor), floor**2)."""
+    f = float(floor)
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError("floor must be finite and positive.")
     return np.maximum(
-        float(g) * np.maximum(np.asarray(counts, dtype=np.float64), 1.0),
-        1.0,
+        float(g) * np.maximum(np.asarray(counts, dtype=np.float64), f),
+        f * f,
     )

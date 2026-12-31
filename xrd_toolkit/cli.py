@@ -182,6 +182,8 @@ def _summary(res: PipelineResult, scan: Path, project: Optional[Path], tube: Opt
         "wavelength_assumed": res.geometry_result.wavelength_source.startswith("assumed_"),
         "scan_processing_status": str(res.scan_data.metadata.get("scan_processing_status", "unknown")),
         "sigma_validated": bool(res.fit_result.sigma_validated), "n_peaks": len(res.fit_result.peaks),
+        "intensity_floor": (getattr(res, "bg_result", None).diagnostics.get("intensity_floor") if getattr(res, "bg_result", None) is not None else None),
+        "background_warnings": (list(getattr(res, "bg_result", None).diagnostics.get("warnings", ())) if getattr(res, "bg_result", None) is not None else []),
         "calibration_source": dict(source), "gates": res.registry.to_dicts(),
         "standard_gates": res.standard_registry.to_dicts() if res.standard_registry is not None else None,
         "microstructure": md,
