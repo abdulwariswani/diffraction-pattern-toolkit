@@ -66,7 +66,6 @@ class ProjectConfig:
     project_schema_version: str = PROJECT_SCHEMA_VERSION
     kalpha2_mode: str = "auto"
     kbeta_filtered: Optional[bool] = None
-    kbeta_wavelength_A: Optional[float] = None
     goniometer_radius_mm: Optional[float] = None
     scan_processing_status: str = "unknown"
     intensity_units: str = "unknown"
@@ -78,6 +77,7 @@ class ProjectConfig:
     n_sim: int = DEFAULT_N_SIM
     false_alarm_rate: float = DEFAULT_FALSE_ALARM_RATE
     calibration_reference: str = "calibration.json"
+    kbeta_wavelength_A: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {

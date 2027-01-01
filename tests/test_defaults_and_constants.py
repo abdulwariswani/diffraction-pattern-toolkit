@@ -25,6 +25,13 @@ from xrd_toolkit.radiation_treatment import (
 )
 
 
+def test_project_config_preserves_positional_goniometer_radius() -> None:
+    cfg = ProjectConfig("cu", 1.540593, 1.544427, 1.540593, "2", "auto", False, 185.0)
+
+    assert cfg.goniometer_radius_mm == 185.0
+    assert cfg.kbeta_wavelength_A is None
+
+
 def test_project_config_defaults_match_toolkit_config_defaults() -> None:
     """Issue #13: CLI ProjectConfig and library ToolkitConfig must match canonical defaults."""
     lib_cfg = ToolkitConfig()
