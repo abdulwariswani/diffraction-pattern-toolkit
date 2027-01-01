@@ -105,7 +105,7 @@ _HEADER_KEY_MAP: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"^(?:k\s*[-_ ]?\s*(?:beta|β)\s*(?:filtered|filter)|k\s*b\s*[-_ ]?\s*(?:filtered|filter)|beta\s*[-_ ]?\s*filter(?:ed)?|kbeta_filtered)$",
+            r"^(?:k[-_ ]*(?:beta|β|b)[-_ ]*filter(?:ed)?|beta[-_ ]*filter(?:ed)?)$",
             re.I,
         ),
         "kbeta_filtered",
@@ -895,7 +895,7 @@ def _parse_kbeta_filtered(raw_value: Any) -> Optional[bool]:
         return None
     if norm in {"filtered", "true", "yes", "on", "1", "enabled", "present"}:
         return True
-    if norm in {"none", "unfiltered", "absent", "false", "no", "off", "0", "disabled"}:
+    if norm in {"none", "unfiltered", "no filter", "not filtered", "absent", "false", "no", "off", "0", "disabled"}:
         return False
     raise ValueError(f"Invalid kbeta_filtered={raw_value!r}.")
 
