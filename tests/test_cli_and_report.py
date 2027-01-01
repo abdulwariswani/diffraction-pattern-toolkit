@@ -4,6 +4,7 @@ import csv
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -307,3 +308,95 @@ def test_cli_phase_without_micro_warns_and_report_displays_phase_metadata(
     summary_path.write_text(json.dumps(summary), encoding="utf-8")
     text = write_report(results).read_text(encoding="utf-8")
     assert "all peaks (--all-peaks)" in text
+
+
+def test_cli_and_project_wire_kbeta_wavelength_for_masking(tmp_path: Path, monkeypatch) -> None:
+    import math
+    from xrd_toolkit.constants import LAB6_SRM_660C_A_ANGSTROM, TUBE_WAVELENGTHS_ANGSTROM
+    from xrd_toolkit.project import ProjectConfig
+
+    cu_ka1, cu_ka2, cu_kb1 = TUBE_WAVELENGTHS_ANGSTROM["cu"]
+    # 1. ProjectConfig roundtrips explicit kbeta_wavelength_A and falls back for legacy configs.
+    proj_cfg = ProjectConfig(
+        tube="cu", lambda_kalpha1_A=cu_ka1, lambda_kalpha2_A=cu_ka2,
+        default_wavelength_A=cu_ka1, kbeta_filtered=False, kbeta_wavelength_A=cu_kb1,
+    )
+    rehydrated = ProjectConfig.from_dict(proj_cfg.to_dict())
+    assert rehydrated == proj_cfg
+    assert rehydrated.to_toolkit_config().background.kbeta_wavelength_A == pytest.approx(cu_kb1)
+
+    legacy_proj = ProjectConfig.from_dict({
+        "instrument": {
+            "tube": "cu", "lambda_kalpha1_A": cu_ka1,
+            "lambda_kalpha2_A": cu_ka2, "kbeta_filtered": False,
+        }
+    })
+    assert legacy_proj.to_toolkit_config().background.kbeta_wavelength_A == pytest.approx(cu_kb1)
+
+    # 2. init --no-kbeta-filtered -> analyze --project applies Kbeta masking end-to-end.
+    x = np.arange(20.0, 75.0, 0.02)
+    std_y = np.full_like(x, 100.0)
+    for n in (1, 2, 3, 4, 5, 6):
+        d = LAB6_SRM_660C_A_ANGSTROM / math.sqrt(n)
+        c1 = math.degrees(2.0 * math.asin(cu_ka1 / (2.0 * d)))
+        std_y += 2000.0 * np.exp(-4.0 * math.log(2.0) * ((x - c1) / 0.12) ** 2)
+    rng = np.random.default_rng(0)
+    std_y = rng.poisson(std_y).astype(float)
+    std_path = tmp_path / "std.xy"
+    std_path.write_text(
+        "\n".join(["# Intensity units: counts", *(f"{t:.4f}\t{v:.3f}" for t, v in zip(x, std_y))]) + "\n",
+        encoding="utf-8",
+    )
+
+    sample_y = np.full_like(x, 100.0) + 1500.0 * np.exp(-4.0 * math.log(2.0) * ((x - 45.0) / 0.25) ** 2)
+    sample_y = rng.poisson(sample_y).astype(float)
+    sample_path = tmp_path / "sample.xy"
+    sample_path.write_text(
+        "\n".join(["# Intensity units: counts", *(f"{t:.4f}\t{v:.3f}" for t, v in zip(x, sample_y))]) + "\n",
+        encoding="utf-8",
+    )
+
+    proj_dir = tmp_path / "proj"
+    assert main(["init", str(proj_dir), "--standard", str(std_path), "--spec", "lab6", "--no-kbeta-filtered"]) == 0
+    saved_cfg = json.loads((proj_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved_cfg["instrument"]["kbeta_filtered"] is False
+    assert saved_cfg["instrument"]["kbeta_wavelength_A"] == pytest.approx(cu_kb1)
+
+    captured: list[Any] = []
+    real_run = cli_mod.run_xrd_analysis
+
+    def _spy_run(scan_path, *, config=None, output_dir=None, calibration_result=None):
+        res = real_run(scan_path, config=config, output_dir=output_dir, calibration_result=calibration_result)
+        captured.append((config, res))
+        return res
+
+    monkeypatch.setattr(cli_mod, "run_xrd_analysis", _spy_run)
+    assert main(["analyze", str(sample_path), "--project", str(proj_dir), "--out", str(tmp_path / "out_proj")]) == 0
+    cfg_proj, res_proj = captured[-1]
+    assert cfg_proj.background.kbeta_wavelength_A == pytest.approx(cu_kb1)
+    assert res_proj.bg_result.diagnostics["mask"]["kbeta_masking_applied"] is True
+    assert any(40.0 < pos < 41.0 for pos in res_proj.bg_result.diagnostics["mask"]["kbeta_positions"])
+
+    # 3. analyze --tube cu --no-kbeta-filtered (no --project) populates Kbeta and masks it.
+    assert main(["analyze", str(sample_path), "--tube", "cu", "--no-kbeta-filtered", "--out", str(tmp_path / "out_tube")]) == 0
+    cfg_tube, res_tube = captured[-1]
+    assert cfg_tube.background.kbeta_filtered is False
+    assert cfg_tube.background.lambda_primary_A == pytest.approx(cu_ka1)
+    assert cfg_tube.background.kbeta_wavelength_A == pytest.approx(cu_kb1)
+    assert res_tube.bg_result.diagnostics["mask"]["kbeta_masking_applied"] is True
+
+    # 4. batch --tube cu --kbeta-filtered / --no-kbeta-filtered wires tube Kbeta and override flag.
+    scan_dir = tmp_path / "batch_scans"
+    scan_dir.mkdir()
+    (scan_dir / "s1.xy").write_text(sample_path.read_text(encoding="utf-8"), encoding="utf-8")
+    assert main(["batch", str(scan_dir), "--project", str(proj_dir), "--tube", "cu", "--kbeta-filtered", "--out", str(tmp_path / "out_batch_off")]) == 0
+    cfg_batch_off, res_batch_off = captured[-1]
+    assert cfg_batch_off.background.kbeta_filtered is True
+    assert cfg_batch_off.background.kbeta_wavelength_A == pytest.approx(cu_kb1)
+    assert res_batch_off.bg_result.diagnostics["mask"]["kbeta_masking_applied"] is False
+
+    assert main(["batch", str(scan_dir), "--project", str(proj_dir), "--tube", "cu", "--no-kbeta-filtered", "--out", str(tmp_path / "out_batch_on")]) == 0
+    cfg_batch_on, res_batch_on = captured[-1]
+    assert cfg_batch_on.background.kbeta_filtered is False
+    assert cfg_batch_on.background.kbeta_wavelength_A == pytest.approx(cu_kb1)
+    assert res_batch_on.bg_result.diagnostics["mask"]["kbeta_masking_applied"] is True

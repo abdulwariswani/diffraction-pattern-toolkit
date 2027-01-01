@@ -25,6 +25,13 @@ from xrd_toolkit.radiation_treatment import (
 )
 
 
+def test_project_config_preserves_positional_goniometer_radius() -> None:
+    cfg = ProjectConfig("cu", 1.540593, 1.544427, 1.540593, "2", "auto", False, 185.0)
+
+    assert cfg.goniometer_radius_mm == 185.0
+    assert cfg.kbeta_wavelength_A is None
+
+
 def test_project_config_defaults_match_toolkit_config_defaults() -> None:
     """Issue #13: CLI ProjectConfig and library ToolkitConfig must match canonical defaults."""
     lib_cfg = ToolkitConfig()
@@ -302,3 +309,38 @@ def test_scaled_intensity_pipeline_preserves_stage3_stage4_and_cps_conversion(tm
     )
     assert prep.unit_conversion_applied is True
     np.testing.assert_allclose(prep.y_smp, y_counts, rtol=1e-12)
+
+
+def test_project_config_kbeta_wavelength_parity_and_edge_tubes() -> None:
+    """Bug 18: ProjectConfig resolves tube Kbeta wavelength while ToolkitConfig stays neutral."""
+    cu_ka1, cu_ka2, cu_kb1 = _TUBE_WAVELENGTHS["cu"]
+    lib_cfg = ToolkitConfig()
+    assert lib_cfg.background.kbeta_wavelength_A is None
+
+    proj_cfg = ProjectConfig(
+        tube="cu",
+        lambda_kalpha1_A=cu_ka1,
+        lambda_kalpha2_A=cu_ka2,
+        default_wavelength_A=cu_ka1,
+        kbeta_filtered=False,
+    )
+    tk_proj = proj_cfg.to_toolkit_config()
+    assert tk_proj.background.kbeta_filtered is False
+    assert tk_proj.background.lambda_primary_A == pytest.approx(cu_ka1)
+    assert tk_proj.background.kbeta_wavelength_A == pytest.approx(cu_kb1)
+
+    none_tube_cfg = ProjectConfig(
+        tube=None,  # type: ignore[arg-type]
+        lambda_kalpha1_A=cu_ka1,
+        lambda_kalpha2_A=cu_ka2,
+        default_wavelength_A=cu_ka1,
+    ).to_toolkit_config()
+    assert none_tube_cfg.background.kbeta_wavelength_A is None
+
+    unknown_tube_cfg = ProjectConfig(
+        tube="ag",
+        lambda_kalpha1_A=0.5594,
+        lambda_kalpha2_A=0.5638,
+        default_wavelength_A=0.5594,
+    ).to_toolkit_config()
+    assert unknown_tube_cfg.background.kbeta_wavelength_A is None

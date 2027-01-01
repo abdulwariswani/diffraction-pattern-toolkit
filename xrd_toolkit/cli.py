@@ -192,14 +192,15 @@ def _summary(res: PipelineResult, scan: Path, project: Optional[Path], tube: Opt
 
 def _cmd_init(args: argparse.Namespace) -> int:
     tube = args.tube.lower()
-    lam1, lam2, _ = _TUBE_WAVELENGTHS[tube]
+    lam1, lam2, lam_kb = _TUBE_WAVELENGTHS[tube]
     standard = Path(args.standard)
     if not standard.is_file():
         raise _CLIArgOrInputError(f"Standard file not found: {standard}")
     spec, lattice = _build_standard_spec(args.spec, a_angstrom=args.a, wavelength_angstrom=lam1)
     cfg = ProjectConfig(tube=tube, lambda_kalpha1_A=lam1, lambda_kalpha2_A=lam2,
                         default_wavelength_A=lam1,
-                        kbeta_filtered=True if args.kbeta_filtered else False if args.no_kbeta_filtered else None)
+                        kbeta_filtered=True if args.kbeta_filtered else False if args.no_kbeta_filtered else None,
+                        kbeta_wavelength_A=lam_kb)
     tk = replace(cfg.to_toolkit_config(verbose_gates=args.verbose),
                  calibration=CalibrationConfig(standard_path=str(standard), standard_spec=spec))
     _, effective, _, _, _, _, _, fit = _run_stages_1_to_3c(
@@ -246,7 +247,8 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
                  quiet: bool, verbose: bool, emit_cal_notices: bool = True,
                  phase_targets_deg: Optional[Sequence[float]] = None,
                  phase_tol_deg: float = 0.25,
-                 all_peaks: bool = False) -> int:
+                 all_peaks: bool = False,
+                 kbeta_filtered: Optional[bool] = None) -> int:
     if not scan.is_file():
         raise _CLIArgOrInputError(f"Scan file not found: {scan}")
     if (standard is None) != (spec_name is None):
@@ -299,10 +301,12 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
     effective_tube = tube.lower() if tube else (proj_cfg.tube if proj_cfg else None)
     tk = proj_cfg.to_toolkit_config(verbose_gates=verbose) if proj_cfg else ToolkitConfig(verbose_gates=verbose)
     if tube:
-        l1, l2, _ = _TUBE_WAVELENGTHS[tube.lower()]
+        l1, l2, lkb = _TUBE_WAVELENGTHS[tube.lower()]
         tk = replace(tk, radiation=replace(tk.radiation, lambda_kalpha1=l1, lambda_kalpha2=l2),
                      geometry=replace(tk.geometry, wavelength_angstrom=l1),
-                     background=replace(tk.background, lambda_primary_A=l1))
+                     background=replace(tk.background, lambda_primary_A=l1, kbeta_wavelength_A=lkb))
+    if kbeta_filtered is not None:
+        tk = replace(tk, background=replace(tk.background, kbeta_filtered=kbeta_filtered))
 
     configured = dict(tk.metadata.configured)
     if units:
@@ -389,16 +393,19 @@ def _run_analyze(scan: Path, out: Path, *, project: Optional[Path], tube: Option
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
     phase_targets, phase_tol, all_peaks = _validate_micro_phase_args(args)
+    kb_filtered = True if args.kbeta_filtered else False if args.no_kbeta_filtered else None
     return _run_analyze(Path(args.scan), Path(args.out), project=Path(args.project) if args.project else None,
         tube=args.tube, standard=args.standard, spec_name=args.spec, lattice=args.a,
         units=args.units_in, time_step=args.time_per_step, status=args.scan_status,
         micro=args.micro, diagnostics=args.diagnostics, strict=args.strict,
         max_age=args.max_calibration_age_days, quiet=args.quiet, verbose=args.verbose,
-        phase_targets_deg=phase_targets, phase_tol_deg=phase_tol, all_peaks=all_peaks)
+        phase_targets_deg=phase_targets, phase_tol_deg=phase_tol, all_peaks=all_peaks,
+        kbeta_filtered=kb_filtered)
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
     phase_targets, phase_tol, all_peaks = _validate_micro_phase_args(args)
+    kb_filtered = True if args.kbeta_filtered else False if args.no_kbeta_filtered else None
     in_dir = Path(args.scan_dir)
     if not in_dir.is_dir():
         raise _CLIArgOrInputError(f"Batch input directory not found: {in_dir}")
@@ -446,7 +453,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 micro=args.micro, diagnostics=args.diagnostics, strict=args.strict,
                 max_age=args.max_calibration_age_days, quiet=args.quiet, verbose=args.verbose,
                 emit_cal_notices=False, phase_targets_deg=phase_targets,
-                phase_tol_deg=phase_tol, all_peaks=all_peaks)
+                phase_tol_deg=phase_tol, all_peaks=all_peaks,
+                kbeta_filtered=kb_filtered)
         except (_CLIArgOrInputError, GateHalt, ValueError) as exc:
             code, err = 3, str(exc)
         except _CLICalibrationError as exc:
@@ -592,6 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--project", required=required, default=None); p.add_argument("--out", required=True)
         p.add_argument("--tube", choices=tuple(_TUBE_WAVELENGTHS)); p.add_argument("--units-in", choices=("counts", "cps")); p.add_argument("--time-per-step", type=float)
         p.add_argument("--scan-status", choices=("raw", "smoothed", "unknown")); p.add_argument("--micro", action="store_true"); p.add_argument("--phase", default=None, help="Comma-separated target 2theta angles (deg) to include in --micro size/strain"); p.add_argument("--phase-tol", type=float, default=0.25, help="Matching tolerance in deg for --phase (default: 0.25)"); p.add_argument("--all-peaks", action="store_true", help="Allow --micro to use all peaks without --phase filtering"); p.add_argument("--diagnostics", action="store_true"); p.add_argument("--strict", action="store_true")
+        kb_grp = p.add_mutually_exclusive_group(); kb_grp.add_argument("--kbeta-filtered", action="store_true"); kb_grp.add_argument("--no-kbeta-filtered", action="store_true")
         p.add_argument("--max-calibration-age-days", type=int, default=30); p.add_argument("--quiet", action="store_true"); p.add_argument("--verbose", action="store_true")
     analyze = sub.add_parser("analyze", help="Analyze one scan"); analyze.add_argument("scan"); analyze.add_argument("--standard"); analyze.add_argument("--spec", choices=("lab6", "si640f")); analyze.add_argument("--a", type=float); analysis_flags(analyze, False)
     batch = sub.add_parser("batch", help="Analyze scans in a directory"); batch.add_argument("scan_dir"); analysis_flags(batch, True)

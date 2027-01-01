@@ -31,6 +31,7 @@ from .config import (
     StandardSpec,
     ToolkitConfig,
 )
+from .constants import TUBE_WAVELENGTHS_ANGSTROM
 
 PROJECT_SCHEMA_VERSION = "2"
 
@@ -76,6 +77,7 @@ class ProjectConfig:
     n_sim: int = DEFAULT_N_SIM
     false_alarm_rate: float = DEFAULT_FALSE_ALARM_RATE
     calibration_reference: str = "calibration.json"
+    kbeta_wavelength_A: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +88,7 @@ class ProjectConfig:
                 "lambda_kalpha2_A": self.lambda_kalpha2_A,
                 "kalpha2_mode": self.kalpha2_mode,
                 "kbeta_filtered": self.kbeta_filtered,
+                "kbeta_wavelength_A": self.kbeta_wavelength_A,
                 "goniometer_radius_mm": self.goniometer_radius_mm,
                 "default_wavelength_A": self.default_wavelength_A,
             },
@@ -122,6 +125,7 @@ class ProjectConfig:
             lambda_kalpha2_A=float(inst["lambda_kalpha2_A"]),
             kalpha2_mode=str(inst.get("kalpha2_mode", "auto")),
             kbeta_filtered=inst.get("kbeta_filtered"),
+            kbeta_wavelength_A=(float(inst["kbeta_wavelength_A"]) if inst.get("kbeta_wavelength_A") is not None else None),
             goniometer_radius_mm=(float(inst["goniometer_radius_mm"]) if inst.get("goniometer_radius_mm") is not None else None),
             default_wavelength_A=float(inst.get("default_wavelength_A", inst["lambda_kalpha1_A"])),
             scan_processing_status=str(meta.get("scan_processing_status", "unknown")),
@@ -151,12 +155,17 @@ class ProjectConfig:
             configured["intensity_units"] = self.intensity_units
         if self.time_per_step_s is not None:
             configured["time_per_step_s"] = self.time_per_step_s
+        tube_key = self.tube.lower() if self.tube is not None else ""
+        kbeta_wavelength = self.kbeta_wavelength_A
+        if kbeta_wavelength is None and tube_key in TUBE_WAVELENGTHS_ANGSTROM:
+            kbeta_wavelength = TUBE_WAVELENGTHS_ANGSTROM[tube_key][2]
         return ToolkitConfig(
             metadata=MetadataConfig(configured=configured, scan_processing_status=self.scan_processing_status),
             background=BackgroundConfig(
                 method=self.bg_method, snip_bias_trials=self.snip_bias_trials,
                 snip_half_window=self.snip_half_window, kbeta_filtered=self.kbeta_filtered,
                 lambda_primary_A=self.lambda_kalpha1_A,
+                kbeta_wavelength_A=kbeta_wavelength,
             ),
             radiation=RadiationConfig(
                 kalpha2_mode=self.kalpha2_mode, lambda_kalpha1=self.lambda_kalpha1_A,
@@ -346,11 +355,16 @@ def recalibrate_project(
         raise ValueError(
             f"StandardSpec wavelength ({standard_spec.wavelength_angstrom:.5f} A) conflicts with project wavelength ({config.default_wavelength_A:.5f} A)."
         )
+    tube_key = config.tube.lower() if config.tube is not None else ""
+    kbeta_wavelength = config.kbeta_wavelength_A
+    if kbeta_wavelength is None and tube_key in TUBE_WAVELENGTHS_ANGSTROM:
+        kbeta_wavelength = TUBE_WAVELENGTHS_ANGSTROM[tube_key][2]
     base_cfg = ToolkitConfig(
         background=BackgroundConfig(
             method=config.bg_method, snip_bias_trials=config.snip_bias_trials,
             snip_half_window=config.snip_half_window, kbeta_filtered=config.kbeta_filtered,
             lambda_primary_A=config.lambda_kalpha1_A,
+            kbeta_wavelength_A=kbeta_wavelength,
         ),
         radiation=RadiationConfig(
             kalpha2_mode=config.kalpha2_mode, lambda_kalpha1=config.lambda_kalpha1_A,

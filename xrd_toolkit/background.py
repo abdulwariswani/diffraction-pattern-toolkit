@@ -13,7 +13,7 @@ from scipy.ndimage import binary_dilation, median_filter, uniform_filter1d
 from scipy.signal import find_peaks, peak_widths, savgol_coeffs, savgol_filter
 
 from .config import BackgroundConfig, GateRegistry, Provenance, ProvenanceEntry
-from .constants import poisson_variance_floor, resolve_intensity_floor
+from .constants import poisson_variance_floor, radiation_matches_tube, resolve_intensity_floor, TUBE_WAVELENGTHS_ANGSTROM
 from .ingestion import ScanData, _normalize_intensity_units
 from .preprocessing import PreprocessedScan
 
@@ -1094,6 +1094,10 @@ def _resolve_kbeta_params(
         val = _confirmed_value("kbeta_wavelength_angstrom")
         if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0:
             kbeta_wavelength = float(val)
+
+    if (lambda_primary is None and kbeta_wavelength is None
+            and radiation_matches_tube(meta.get("radiation"), "cu")):
+        lambda_primary, _, kbeta_wavelength = TUBE_WAVELENGTHS_ANGSTROM["cu"]
 
     if kbeta_filtered is not False:
         reason = (
