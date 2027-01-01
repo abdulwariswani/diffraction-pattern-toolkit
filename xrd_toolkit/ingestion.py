@@ -37,6 +37,7 @@ SAFE_DEFAULTS: dict[str, Any] = {
     "smoothing_method": None,
     "smoothing_params": None,
     "kalpha2_status": "unknown",
+    "kbeta_filtered": None,
     "radiation": "unknown",
     "wavelength_angstrom": None,
     "k_alpha1_angstrom": None,
@@ -101,6 +102,13 @@ _HEADER_KEY_MAP: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"^(?:k\s*[- ]?\s*alpha\s*2\s*(?:status|processing)|ka2\s*status)$", re.I),
         "kalpha2_status",
+    ),
+    (
+        re.compile(
+            r"^(?:k\s*[-_ ]?\s*(?:beta|β)\s*(?:filtered|filter)|k\s*b\s*[-_ ]?\s*(?:filtered|filter)|beta\s*[-_ ]?\s*filter(?:ed)?|kbeta_filtered)$",
+            re.I,
+        ),
+        "kbeta_filtered",
     ),
     (re.compile(r"^(?:radiation|anode|target|x[- ]?ray\s+source)$", re.I), "radiation"),
     (re.compile(r"^(?:wavelength|lambda|λ)$", re.I), "wavelength_angstrom"),
@@ -716,6 +724,13 @@ def extract_header_metadata(header_lines: Sequence[str]) -> dict[str, Any]:
                     except ValueError:
                         # Leave unparseable or unknown-unit header values unset rather than fabricating them.
                         pass
+                elif canonical_name == "kbeta_filtered":
+                    try:
+                        parsed_kb = _parse_kbeta_filtered(val_raw)
+                    except ValueError:
+                        parsed_kb = None
+                    if parsed_kb is not None:
+                        extracted[canonical_name] = parsed_kb
                 elif canonical_name == "intensity_units":
                     extracted[canonical_name] = _normalize_intensity_units(val_raw)
                 else:
@@ -870,7 +885,24 @@ def resolve_metadata_and_safe_defaults(
     return resolved, provenance
 
 
+def _parse_kbeta_filtered(raw_value: Any) -> Optional[bool]:
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, bool):
+        return raw_value
+    norm = str(raw_value).strip().lower().rstrip(".;,")
+    if norm in {"", "unknown"}:
+        return None
+    if norm in {"filtered", "true", "yes", "on", "1", "enabled", "present"}:
+        return True
+    if norm in {"none", "unfiltered", "absent", "false", "no", "off", "0", "disabled"}:
+        return False
+    raise ValueError(f"Invalid kbeta_filtered={raw_value!r}.")
+
+
 def _coerce_metadata_field(field_name: str, value: Any) -> Any:
+    if field_name == "kbeta_filtered":
+        return _parse_kbeta_filtered(value)
     if field_name == "scan_processing_status":
         if value not in {"raw", "smoothed", "rebinned", "unknown"}:
             raise ValueError(f"Invalid scan_processing_status={value!r}.")

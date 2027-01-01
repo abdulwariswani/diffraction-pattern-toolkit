@@ -117,6 +117,7 @@ def _run_stages_1_to_3c(
         metadata=scan_data.metadata,
         provenance=scan_data.provenance,
         registry=registry,
+        default_tube=eff_cfg.default_tube,
     )
 
     # Stage 3 can infer a doublet only when the primary wavelength was not supplied.

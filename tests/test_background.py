@@ -573,6 +573,84 @@ class TestMetadataGatedKBetaMasking:
         assert np.all(~mask[(x >= 4.8) & (x <= 5.2)])
         assert mask[0]
 
+    def test_kbeta_masking_default_tube_fallback_and_opt_out(self, tmp_path: Path) -> None:
+        from xrd_toolkit import ToolkitConfig, run_pipeline
+        from xrd_toolkit.constants import CU_KALPHA1_WAVELENGTH_ANGSTROM, CU_KBETA1_WAVELENGTH_ANGSTROM
+
+        assert ToolkitConfig().default_tube == "cu"
+        x, y, _ = _make_synthetic_scan(
+            seed=43, n_pts=900, peak_centers=(45.0,), peak_heights=(1500.0,), peak_gammas=(0.35,),
+        )
+        cfg = BackgroundConfig(kbeta_filtered=False, snip_bias_trials=4)
+
+        # 1. Headerless / radiation="unknown" uses Cu default.
+        res_unk = compute_background(x, y, config=cfg, metadata={"radiation": "unknown"})
+        assert res_unk.diagnostics["mask"]["kbeta_masking_applied"] is True
+        assert res_unk.diagnostics["mask"]["lambda_primary_A"] == pytest.approx(CU_KALPHA1_WAVELENGTH_ANGSTROM)
+        assert res_unk.diagnostics["mask"]["kbeta_wavelength_A"] == pytest.approx(CU_KBETA1_WAVELENGTH_ANGSTROM)
+
+        # 2. Motivating .asc case: header has Cu Kalpha1 (and Kalpha2) but no kbeta_wavelength_angstrom.
+        res_asc_meta = compute_background(
+            x,
+            y,
+            config=cfg,
+            metadata={
+                "radiation": "Cu",
+                "wavelength_angstrom": 1.54059,
+                "k_alpha1_angstrom": 1.54059,
+                "k_alpha2_angstrom": 1.54441,
+            },
+        )
+        assert res_asc_meta.diagnostics["mask"]["kbeta_masking_applied"] is True
+        assert res_asc_meta.diagnostics["mask"]["lambda_primary_A"] == pytest.approx(1.54059)
+        assert res_asc_meta.diagnostics["mask"]["kbeta_wavelength_A"] == pytest.approx(CU_KBETA1_WAVELENGTH_ANGSTROM)
+
+        # 3. Non-Cu radiation, lone Kalpha2, default_tube=None, and unknown default_tube="ag" do not fall back.
+        for meta, dt in (
+            ({"radiation": "Co"}, "cu"),
+            ({"k_alpha2_angstrom": 1.79285}, "cu"),
+            ({"radiation": "unknown"}, None),
+            ({"radiation": "unknown"}, "ag"),
+        ):
+            res_skip = compute_background(x, y, config=cfg, metadata=meta, default_tube=dt)
+            assert res_skip.diagnostics["mask"]["kbeta_masking_applied"] is False
+
+        # 4. Header # K-beta filtered: false enables masking with default_tube="cu";
+        #    default_tube=None opts out and explicit kbeta_filtered=True overrides the header.
+        scan_path = tmp_path / "hdr_kb.xy"
+        lines = ["# Intensity units: counts", "# K-beta filtered: false"] + [
+            f"{xi:.4f}\t{yi:.3f}" for xi, yi in zip(x, y)
+        ]
+        scan_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        res_pipe_hdr = run_pipeline(
+            scan_path,
+            config=ToolkitConfig(
+                background=BackgroundConfig(snip_bias_trials=4),
+                verbose_gates=False,
+            ),
+        )
+        assert res_pipe_hdr.bg_result.diagnostics["mask"]["kbeta_masking_applied"] is True
+
+        res_pipe_optout = run_pipeline(
+            scan_path,
+            config=ToolkitConfig(
+                default_tube=None,
+                background=BackgroundConfig(snip_bias_trials=4),
+                verbose_gates=False,
+            ),
+        )
+        assert res_pipe_optout.bg_result.diagnostics["mask"]["kbeta_masking_applied"] is False
+
+        res_pipe_override = run_pipeline(
+            scan_path,
+            config=ToolkitConfig(
+                background=BackgroundConfig(kbeta_filtered=True, snip_bias_trials=4),
+                verbose_gates=False,
+            ),
+        )
+        assert res_pipe_override.bg_result.diagnostics["mask"]["kbeta_masking_applied"] is False
+
 
 class TestStage1ToStage2Integration:
     def test_pipeline_preserves_raw_hash_and_records_q1_q2_gates(self, tmp_path: Path) -> None:
