@@ -1091,9 +1091,9 @@ def _resolve_kbeta_params(
 
     lambda_primary = cfg.lambda_primary_A
     if lambda_primary is None:
-        for key in ("k_alpha1_angstrom", "wavelength_angstrom"):
+        for key in ("k_alpha1_angstrom", "wavelength_angstrom", "lambda_kalpha1"):
             val = _confirmed_value(key)
-            if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0:
+            if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0:
                 lambda_primary = float(val)
                 break
 

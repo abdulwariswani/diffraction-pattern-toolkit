@@ -589,26 +589,36 @@ class TestMetadataGatedKBetaMasking:
         assert res_unk.diagnostics["mask"]["lambda_primary_A"] == pytest.approx(CU_KALPHA1_WAVELENGTH_ANGSTROM)
         assert res_unk.diagnostics["mask"]["kbeta_wavelength_A"] == pytest.approx(CU_KBETA1_WAVELENGTH_ANGSTROM)
 
-        # 2. Motivating .asc case: header has Cu Kalpha1 (and Kalpha2) but no kbeta_wavelength_angstrom.
-        res_asc_meta = compute_background(
-            x,
-            y,
-            config=cfg,
-            metadata={
-                "radiation": "Cu",
-                "wavelength_angstrom": 1.54059,
-                "k_alpha1_angstrom": 1.54059,
-                "k_alpha2_angstrom": 1.54441,
-            },
-        )
-        assert res_asc_meta.diagnostics["mask"]["kbeta_masking_applied"] is True
-        assert res_asc_meta.diagnostics["mask"]["lambda_primary_A"] == pytest.approx(1.54059)
-        assert res_asc_meta.diagnostics["mask"]["kbeta_wavelength_A"] == pytest.approx(CU_KBETA1_WAVELENGTH_ANGSTROM)
+        # 2. Motivating .asc case and legacy lambda_kalpha1/2 doublet: Kalpha1 + Kalpha2 without Kbeta.
+        for meta_doublet, expected_lam1 in (
+            (
+                {
+                    "radiation": "Cu",
+                    "wavelength_angstrom": 1.54059,
+                    "k_alpha1_angstrom": 1.54059,
+                    "k_alpha2_angstrom": 1.54441,
+                },
+                1.54059,
+            ),
+            (
+                {
+                    "lambda_kalpha1": 1.540593,
+                    "lambda_kalpha2": 1.544427,
+                },
+                1.540593,
+            ),
+        ):
+            res_asc_meta = compute_background(x, y, config=cfg, metadata=meta_doublet)
+            assert res_asc_meta.diagnostics["mask"]["kbeta_masking_applied"] is True
+            assert res_asc_meta.diagnostics["mask"]["lambda_primary_A"] == pytest.approx(expected_lam1)
+            assert res_asc_meta.diagnostics["mask"]["kbeta_wavelength_A"] == pytest.approx(CU_KBETA1_WAVELENGTH_ANGSTROM)
 
         # 3. Non-Cu radiation, lone Kalpha2, default_tube=None, and unknown default_tube="ag" do not fall back.
         for meta, dt in (
             ({"radiation": "Co"}, "cu"),
             ({"k_alpha2_angstrom": 1.79285}, "cu"),
+            ({"lambda_kalpha2": 1.79285}, "cu"),
+            ({"lambda_kalpha1": 1.78897, "lambda_kalpha2": 1.79285}, "cu"),
             ({"radiation": "unknown"}, None),
             ({"radiation": "unknown"}, "ag"),
         ):
