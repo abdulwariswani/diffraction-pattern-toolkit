@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -355,27 +355,8 @@ def recalibrate_project(
         raise ValueError(
             f"StandardSpec wavelength ({standard_spec.wavelength_angstrom:.5f} A) conflicts with project wavelength ({config.default_wavelength_A:.5f} A)."
         )
-    tube_key = config.tube.lower() if config.tube is not None else ""
-    kbeta_wavelength = config.kbeta_wavelength_A
-    if kbeta_wavelength is None and tube_key in TUBE_WAVELENGTHS_ANGSTROM:
-        kbeta_wavelength = TUBE_WAVELENGTHS_ANGSTROM[tube_key][2]
-    base_cfg = ToolkitConfig(
-        background=BackgroundConfig(
-            method=config.bg_method, snip_bias_trials=config.snip_bias_trials,
-            snip_half_window=config.snip_half_window, kbeta_filtered=config.kbeta_filtered,
-            lambda_primary_A=config.lambda_kalpha1_A,
-            kbeta_wavelength_A=kbeta_wavelength,
-        ),
-        radiation=RadiationConfig(
-            kalpha2_mode=config.kalpha2_mode, lambda_kalpha1=config.lambda_kalpha1_A,
-            lambda_kalpha2=config.lambda_kalpha2_A,
-        ),
-        detection=DetectionConfig(
-            snr_threshold=config.snr_threshold, n_sim=config.n_sim,
-            false_alarm_rate=config.false_alarm_rate,
-        ),
-        geometry=GeometryConfig(wavelength_angstrom=config.default_wavelength_A,
-                                 goniometer_radius_mm=config.goniometer_radius_mm),
+    base_cfg = replace(
+        config.to_toolkit_config(verbose_gates=False),
         calibration=CalibrationConfig(standard_path=str(src_std), standard_spec=standard_spec),
     )
     std_cfg = _build_standard_config(base_cfg)

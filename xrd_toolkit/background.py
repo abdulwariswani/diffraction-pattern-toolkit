@@ -13,7 +13,12 @@ from scipy.ndimage import binary_dilation, median_filter, uniform_filter1d
 from scipy.signal import find_peaks, peak_widths, savgol_coeffs, savgol_filter
 
 from .config import BackgroundConfig, GateRegistry, Provenance, ProvenanceEntry
-from .constants import poisson_variance_floor, radiation_matches_tube, resolve_intensity_floor, TUBE_WAVELENGTHS_ANGSTROM
+from .constants import (
+    TUBE_WAVELENGTHS_ANGSTROM,
+    poisson_variance_floor,
+    radiation_matches_tube,
+    resolve_intensity_floor,
+)
 from .ingestion import ScanData, _normalize_intensity_units
 from .preprocessing import PreprocessedScan
 
@@ -1058,12 +1063,15 @@ def _resolve_kbeta_params(
     cfg: BackgroundConfig,
     metadata: Optional[Mapping[str, Any]],
     provenance: Optional[Mapping[str, ProvenanceEntry]],
+    *,
+    default_tube: Optional[str] = "cu",
 ) -> Tuple[Optional[bool], Optional[float], Optional[float], str]:
     """
-    Resolve metadata-gated Kβ masking inputs without assuming radiation or filtering.
+    Resolve metadata-gated Kβ masking inputs.
 
-    Kβ masking is enabled only when ``kbeta_filtered is False`` AND both
-    ``lambda_primary_A`` and ``kbeta_wavelength_A`` are explicitly provided.
+    Kβ masking is enabled when ``kbeta_filtered is False`` AND both
+    ``lambda_primary_A`` and ``kbeta_wavelength_A`` are resolved (explicitly, from
+    confirmed metadata, or via ``default_tube`` fallback when radiation permits).
     """
     meta = metadata or {}
     prov = provenance or {}
@@ -1083,9 +1091,9 @@ def _resolve_kbeta_params(
 
     lambda_primary = cfg.lambda_primary_A
     if lambda_primary is None:
-        for key in ("k_alpha1_angstrom", "wavelength_angstrom"):
+        for key in ("k_alpha1_angstrom", "wavelength_angstrom", "lambda_kalpha1"):
             val = _confirmed_value(key)
-            if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0:
+            if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0:
                 lambda_primary = float(val)
                 break
 
@@ -1095,10 +1103,6 @@ def _resolve_kbeta_params(
         if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0:
             kbeta_wavelength = float(val)
 
-    if (lambda_primary is None and kbeta_wavelength is None
-            and radiation_matches_tube(meta.get("radiation"), "cu")):
-        lambda_primary, _, kbeta_wavelength = TUBE_WAVELENGTHS_ANGSTROM["cu"]
-
     if kbeta_filtered is not False:
         reason = (
             "skipped: kbeta_filtered is True"
@@ -1106,6 +1110,26 @@ def _resolve_kbeta_params(
             else "skipped: kbeta_filtered is unknown/None"
         )
         return kbeta_filtered, lambda_primary, kbeta_wavelength, reason
+
+    tube_key = default_tube.strip().lower() if default_tube is not None else None
+    if (
+        cfg.lambda_primary_A is None
+        and cfg.kbeta_wavelength_A is None
+        and kbeta_wavelength is None
+        and tube_key is not None
+        and tube_key in TUBE_WAVELENGTHS_ANGSTROM
+        and radiation_matches_tube(meta.get("radiation"), tube_key)
+    ):
+        tube_ka1, _, tube_kb1 = TUBE_WAVELENGTHS_ANGSTROM[tube_key]
+        if lambda_primary is None:
+            if (
+                _confirmed_value("k_alpha2_angstrom") is None
+                and _confirmed_value("lambda_kalpha2") is None
+            ):
+                lambda_primary = tube_ka1
+                kbeta_wavelength = tube_kb1
+        elif abs(lambda_primary - tube_ka1) / tube_ka1 < 0.005:
+            kbeta_wavelength = tube_kb1
 
     if lambda_primary is None or kbeta_wavelength is None:
         missing = []
@@ -1140,6 +1164,7 @@ def make_pass2_mask(
     *,
     metadata: Optional[Mapping[str, Any]] = None,
     provenance: Optional[Mapping[str, ProvenanceEntry]] = None,
+    default_tube: Optional[str] = "cu",
 ) -> Tuple[np.ndarray, dict[str, Any]]:
     """
     Build the refined fixed background mask (``mask_fixed``).
@@ -1186,7 +1211,7 @@ def make_pass2_mask(
             source = "pass1_fallback_overmasked"
 
     kb_filtered, lam_prim, lam_kb, kb_reason = _resolve_kbeta_params(
-        cfg, metadata, provenance
+        cfg, metadata, provenance, default_tube=default_tube
     )
     beta_positions: list[float] = []
     kb_applied = False
@@ -1418,6 +1443,7 @@ def compute_background(
     provenance: Optional[Mapping[str, ProvenanceEntry]] = None,
     registry: Optional[GateRegistry] = None,
     raw_sha256: Optional[str] = None,
+    default_tube: Optional[str] = "cu",
 ) -> BackgroundResult:
     """
     Execute the complete Stage 2 / Module 1 background estimation workflow.
@@ -1518,6 +1544,7 @@ def compute_background(
         cfg,
         metadata=metadata,
         provenance=provenance,
+        default_tube=default_tube,
     )
     g_point, g_rel_sample_pt = _estimate_g_with_uncertainty(
         x_arr, y_arr, mask=mask_fixed
@@ -2083,6 +2110,7 @@ def estimate_background(
     metadata: Optional[Mapping[str, Any]] = None,
     provenance: Optional[Mapping[str, ProvenanceEntry]] = None,
     registry: Optional[GateRegistry] = None,
+    default_tube: Optional[str] = "cu",
 ) -> BackgroundResult:
     """
     Convenience wrapper accepting Stage 1 ``ScanData`` or ``PreprocessedScan``.
@@ -2115,6 +2143,7 @@ def estimate_background(
         provenance=prov,
         registry=registry,
         raw_sha256=raw_sha,
+        default_tube=default_tube,
     )
 
 

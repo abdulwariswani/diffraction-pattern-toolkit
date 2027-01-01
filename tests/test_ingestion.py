@@ -754,3 +754,30 @@ class TestRigakuMiniFlexIngestion:
         trunc_asc.write_text("\n".join(asc_lines) + "\n", encoding="utf-8")
         with pytest.raises(ValueError, match=r"missing \*END"):
             ingest_scan(trunc_asc, registry=GateRegistry(verbose=False))
+
+    @pytest.mark.parametrize(
+        ("header_line", "expected_val", "expected_prov"),
+        [
+            ("# K-beta filtered: false", False, Provenance.PARSED_HEADER),
+            ("# K-beta filter: unfiltered.", False, Provenance.PARSED_HEADER),
+            ("# Kbeta filtered: TRUE;", True, Provenance.PARSED_HEADER),
+            ("# K-beta filter: Ni", None, Provenance.UNKNOWN_SKIPPED),
+            ("# K-beta filtered: unknown", None, Provenance.UNKNOWN_SKIPPED),
+        ],
+    )
+    def test_parses_kbeta_filtered_header_and_skips_ambiguous_material(
+        self, tmp_path: Path, header_line: str, expected_val, expected_prov: Provenance
+    ) -> None:
+        xs = np.linspace(20.0, 22.0, 11)
+        ys = np.full(11, 50.0)
+        path = _write_scan_lines(tmp_path / "kb.xy", xs, ys, header=[header_line])
+        scan = ingest_scan(path, registry=GateRegistry(verbose=False))
+        assert scan.metadata["kbeta_filtered"] is expected_val
+        assert scan.provenance["kbeta_filtered"].provenance == expected_prov
+
+        with pytest.raises(ValueError, match="kbeta_filtered"):
+            ingest_scan(
+                path,
+                metadata_config=MetadataConfig(configured={"kbeta_filtered": "Ni"}),
+                registry=GateRegistry(verbose=False),
+            )

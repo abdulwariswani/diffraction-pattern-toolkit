@@ -326,3 +326,35 @@ def test_recalibrate_project_allows_spec_without_wavelength(tmp_path, monkeypatc
     spec = StandardSpec(name="angles", reference_two_theta_deg=(22.0, 32.0),
                         wavelength_angstrom=None)
     assert recalibrate_project(project, standard_path=standard, standard_spec=spec).is_file()
+
+
+def test_recalibrate_project_uses_to_toolkit_config(tmp_path, monkeypatch) -> None:
+    import json
+    import xrd_toolkit.pipeline as pipeline
+    import xrd_toolkit.project as project_module
+
+    standard = tmp_path / "standard.xy"
+    standard.write_text("data\n", encoding="utf-8")
+    project = tmp_path / "project"
+    config = ProjectConfig(
+        tube="cu", lambda_kalpha1_A=1.540593, lambda_kalpha2_A=1.544427,
+        default_wavelength_A=1.540593, kbeta_filtered=False,
+        kbeta_wavelength_A=1.392246, snip_bias_trials=12,
+        scan_processing_status="raw",
+    )
+    project.mkdir()
+    (project / "config.json").write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    seen_cfgs = []
+    cal = _calibration_for_persistence()
+
+    def _spy_run(path, std_cfg, reg):
+        seen_cfgs.append(std_cfg)
+        return (None, std_cfg, None, None, None, None, None, object())
+
+    monkeypatch.setattr(pipeline, "_run_stages_1_to_3c", _spy_run)
+    monkeypatch.setattr(project_module, "calibrate_instrument", lambda *a, **k: cal)
+    spec = StandardSpec(name="angles", reference_two_theta_deg=(22.0, 32.0), wavelength_angstrom=None)
+    assert recalibrate_project(project, standard_path=standard, standard_spec=spec).is_file()
+    assert seen_cfgs[-1].background.kbeta_filtered is False
+    assert seen_cfgs[-1].background.kbeta_wavelength_A == pytest.approx(1.392246)
+    assert seen_cfgs[-1].background.snip_bias_trials == 12

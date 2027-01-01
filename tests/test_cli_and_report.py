@@ -258,6 +258,38 @@ def test_report_distinguishes_skipped_phase_matching_from_zero_counts(
     assert ("Excluded:</strong> 0" in text) == computed
 
 
+def test_cli_analyze_no_kbeta_filtered_uses_cu_default_without_tube_or_project(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import math
+    from xrd_toolkit.constants import CU_KALPHA1_WAVELENGTH_ANGSTROM, CU_KBETA1_WAVELENGTH_ANGSTROM
+
+    rng = np.random.default_rng(7)
+    x = np.arange(20.0, 75.0, 0.02)
+    y_mean = np.full_like(x, 100.0) + 1500.0 * np.exp(-4.0 * math.log(2.0) * ((x - 45.0) / 0.25) ** 2)
+    y = rng.poisson(y_mean)
+    scan_path = tmp_path / "bare_cu.xy"
+    scan_path.write_text(
+        "\n".join(["# Intensity units: counts", *(f"{t:.4f}\t{v}" for t, v in zip(x, y))]) + "\n",
+        encoding="utf-8",
+    )
+
+    captured: list[Any] = []
+    real_run = cli_mod.run_xrd_analysis
+
+    def _spy_run(path, *, config=None, output_dir=None, calibration_result=None):
+        res = real_run(path, config=config, output_dir=output_dir, calibration_result=calibration_result)
+        captured.append(res)
+        return res
+
+    monkeypatch.setattr(cli_mod, "run_xrd_analysis", _spy_run)
+    assert main(["analyze", str(scan_path), "--no-kbeta-filtered", "--out", str(tmp_path / "out")]) == 0
+    mask_info = captured[-1].bg_result.diagnostics["mask"]
+    assert mask_info["kbeta_masking_applied"] is True
+    assert mask_info["lambda_primary_A"] == pytest.approx(CU_KALPHA1_WAVELENGTH_ANGSTROM)
+    assert mask_info["kbeta_wavelength_A"] == pytest.approx(CU_KBETA1_WAVELENGTH_ANGSTROM)
+
+
 def test_cli_phase_without_micro_warns_and_report_displays_phase_metadata(
     tmp_path: Path, capsys
 ) -> None:
